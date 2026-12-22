@@ -12,8 +12,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 )
@@ -23,6 +23,7 @@ type Item struct {
 	Title     string    `json:"title"`
 	Link      string    `json:"link"`
 	Summary   string    `json:"summary,omitempty"`
+	Article   string    `json:"article,omitempty"`
 	Source    string    `json:"source,omitempty"`
 	Published time.Time `json:"published"`
 }
@@ -35,9 +36,23 @@ const (
 
 var tagRe = regexp.MustCompile(`(?s)<[^>]*>`)
 
-// Fetch загружает все ленты. Ошибка отдельной ленты не фатальна:
-// новости берутся из остальных, а сбойные ленты попадают в лог.
-func Fetch(ctx context.Context, client *http.Client, feeds []string) ([]Item, error) {
+// FetchOptions — какие ленты загрузить.
+type FetchOptions struct {
+	Feeds       []string // фиксированные RSS/Atom-ленты
+	SearchFeeds []string // шаблоны поисковых лент; {query} заменяется темой
+	Topic       string   // тема для поисковых лент
+}
+
+// Fetch загружает фиксированные и поисковые ленты по теме. Ошибка отдельной
+// ленты не фатальна: новости берутся из остальных, а сбойные ленты попадают в лог.
+func Fetch(ctx context.Context, client *http.Client, opts FetchOptions) ([]Item, error) {
+	feeds := append([]string(nil), opts.Feeds...)
+	if query := url.QueryEscape(strings.TrimSpace(opts.Topic)); query != "" {
+		for _, tpl := range opts.SearchFeeds {
+			feeds = append(feeds, strings.ReplaceAll(tpl, "{query}", query))
+		}
+	}
+
 	var all []Item
 	var errs []error
 	for _, feed := range feeds {
@@ -134,7 +149,7 @@ func parseRSS(data []byte) ([]Item, error) {
 	for _, raw := range doc.Channel.Items {
 		item := Item{
 			Title:     cleanText(raw.Title),
-			Link:      strings.TrimSpace(raw.Link),
+			Link:      CanonicalLink(raw.Link),
 			Summary:   truncate(cleanText(raw.Description), maxSummaryRunes),
 			Source:    source,
 			Published: parseDate(raw.PubDate),
@@ -179,7 +194,7 @@ func parseAtom(data []byte) ([]Item, error) {
 		}
 		item := Item{
 			Title:     cleanText(raw.Title),
-			Link:      link,
+			Link:      CanonicalLink(link),
 			Summary:   truncate(cleanText(firstNonEmpty(raw.Summary, raw.Content)), maxSummaryRunes),
 			Source:    source,
 			Published: parseDate(firstNonEmpty(raw.Published, raw.Updated)),
@@ -190,84 +205,6 @@ func parseAtom(data []byte) ([]Item, error) {
 		items = append(items, item)
 	}
 	return items, nil
-}
-
-// Select убирает дубли и записи, отсеянные skip, ранжирует новости по
-// релевантности теме и свежести и возвращает не больше limit штук.
-func Select(items []Item, topic string, limit int, skip func(Item) bool) []Item {
-	stems := topicStems(topic)
-
-	type candidate struct {
-		item  Item
-		score int
-	}
-
-	seen := make(map[string]struct{}, len(items))
-	candidates := make([]candidate, 0, len(items))
-	for _, it := range items {
-		key := linkKey(it.Link)
-		if key == "" {
-			continue
-		}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		if skip != nil && skip(it) {
-			continue
-		}
-
-		title := strings.ToLower(it.Title)
-		summary := strings.ToLower(it.Summary)
-		score := 0
-		for _, stem := range stems {
-			if strings.Contains(title, stem) {
-				score += 2
-			}
-			if strings.Contains(summary, stem) {
-				score++
-			}
-		}
-		candidates = append(candidates, candidate{item: it, score: score})
-	}
-
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].score != candidates[j].score {
-			return candidates[i].score > candidates[j].score
-		}
-		return candidates[i].item.Published.After(candidates[j].item.Published)
-	})
-
-	if limit > 0 && len(candidates) > limit {
-		candidates = candidates[:limit]
-	}
-	out := make([]Item, len(candidates))
-	for i, c := range candidates {
-		out[i] = c.item
-	}
-	return out
-}
-
-// topicStems превращает тему в короткие основы слов: «нейросети» находят
-// «нейросетей», «технологии» — «технологий». Это не морфология, а простая
-// и предсказуемая эвристика по первым пяти буквам.
-func topicStems(topic string) []string {
-	var stems []string
-	for _, word := range strings.Fields(strings.ToLower(topic)) {
-		r := []rune(word)
-		if len(r) > 5 {
-			r = r[:5]
-		}
-		if len(r) < 3 {
-			continue
-		}
-		stems = append(stems, string(r))
-	}
-	return stems
-}
-
-func linkKey(link string) string {
-	return strings.ToLower(strings.TrimSpace(link))
 }
 
 // feedTitle чистит название ленты; некоторые ленты отдают его с двоеточием на конце.

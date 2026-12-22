@@ -49,6 +49,31 @@ func TestWriteUsesLLM(t *testing.T) {
 	}
 }
 
+func TestBuildPromptPrefersArticle(t *testing.T) {
+	_, user := buildPrompt("технологии", []news.Item{
+		{
+			Title:   "Заголовок",
+			Link:    "https://example.com/1",
+			Summary: "Короткое описание",
+			Article: "Полный текст статьи.\n\nВторой абзац с подробностями.",
+		},
+		{
+			Title:   "Без статьи",
+			Link:    "https://example.com/2",
+			Summary: "Описание из ленты",
+		},
+	})
+	if !strings.Contains(user, "Полный текст статьи. Второй абзац") {
+		t.Errorf("в промпте нет текста статьи: %s", user)
+	}
+	if strings.Contains(user, "Короткое описание") {
+		t.Errorf("вместо статьи подставлено краткое описание: %s", user)
+	}
+	if !strings.Contains(user, "Описание из ленты") {
+		t.Errorf("без статьи должно использоваться описание из ленты: %s", user)
+	}
+}
+
 func TestWriteFallsBackToDigest(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":{"message":"boom"}}`, http.StatusInternalServerError)

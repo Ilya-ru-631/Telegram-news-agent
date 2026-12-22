@@ -32,8 +32,8 @@ func main() {
 	defer stop()
 
 	drafts, seen := store.Stats()
-	log.Printf("тема «%s», лент: %d, новостей в посте: до %d, генератор: %s",
-		cfg.Topic, len(cfg.Feeds), cfg.MaxNews, generatorName(cfg))
+	log.Printf("тема «%s», лент: %d, поисковых: %d, новостей в посте: до %d, генератор: %s",
+		cfg.Topic, len(cfg.Feeds), len(cfg.SearchFeeds), cfg.MaxNews, generatorName(cfg))
 	log.Printf("состояние: %s (черновиков: %d, ссылок: %d)", cfg.StateFile, drafts, seen)
 	if cfg.ChannelID != 0 {
 		log.Printf("публикация в канал %d", cfg.ChannelID)

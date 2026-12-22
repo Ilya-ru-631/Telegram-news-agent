@@ -72,6 +72,9 @@ func TestStorePersistsState(t *testing.T) {
 	if !s2.IsSeen("https://example.com/1") {
 		t.Error("ссылка не запомнилась")
 	}
+	if !s2.IsSeen("https://www.example.com/1/?utm_source=tg") {
+		t.Error("каноническая форма запомненной ссылки не распознана")
+	}
 	if s2.IsSeen("https://example.com/2") {
 		t.Error("лишняя ссылка попала в список увиденных")
 	}
