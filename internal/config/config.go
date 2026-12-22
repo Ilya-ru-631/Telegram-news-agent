@@ -1,4 +1,5 @@
-package main
+// Package config читает и валидирует настройки агента из переменных окружения.
+package config
 
 import (
 	"errors"
@@ -9,7 +10,7 @@ import (
 	"time"
 )
 
-// Config — настройки агента, которые читаются из переменных окружения.
+// Config — настройки агента.
 type Config struct {
 	BotToken   string        // токен бота от @BotFather
 	AdminID    int64         // чат администратора, которому приходят черновики
@@ -21,13 +22,17 @@ type Config struct {
 	LLMAPIKey  string        // ключ LLM; пусто — генерация по шаблону
 	LLMModel   string        // модель
 	Interval   time.Duration // период автосбора; 0 — только вручную
+	StateFile  string        // путь к JSON-файлу состояния
 }
 
-const defaultFeeds = "https://habr.com/ru/rss/news/?fl=ru,https://3dnews.ru/news/rss/"
+const (
+	defaultFeeds = "https://habr.com/ru/rss/news/?fl=ru,https://3dnews.ru/news/rss/"
+	defaultState = "data/state.json"
+)
 
-// LoadConfig читает окружение и возвращает все ошибки валидации разом,
+// Load читает окружение и возвращает все ошибки валидации разом,
 // чтобы не запускать бота с половиной настроек.
-func LoadConfig() (Config, error) {
+func Load() (Config, error) {
 	cfg := Config{
 		BotToken:   strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
 		Topic:      envOr("TOPIC", "технологии"),
@@ -36,6 +41,7 @@ func LoadConfig() (Config, error) {
 		LLMBaseURL: strings.TrimRight(envOr("LLM_BASE_URL", "https://api.openai.com/v1"), "/"),
 		LLMAPIKey:  strings.TrimSpace(os.Getenv("LLM_API_KEY")),
 		LLMModel:   envOr("LLM_MODEL", "gpt-4o-mini"),
+		StateFile:  envOr("STATE_FILE", defaultState),
 	}
 
 	var errs []error
