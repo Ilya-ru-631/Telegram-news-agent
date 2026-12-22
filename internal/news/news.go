@@ -1,4 +1,6 @@
-package main
+// Package news загружает новости из RSS/Atom-лент, очищает их от HTML
+// и отбирает самые релевантные теме.
+package news
 
 import (
 	"bytes"
@@ -16,13 +18,13 @@ import (
 	"time"
 )
 
-// NewsItem — одна новость из ленты, уже очищенная от HTML.
-type NewsItem struct {
-	Title     string
-	Link      string
-	Summary   string
-	Source    string
-	Published time.Time
+// Item — одна новость из ленты, уже очищенная от HTML.
+type Item struct {
+	Title     string    `json:"title"`
+	Link      string    `json:"link"`
+	Summary   string    `json:"summary,omitempty"`
+	Source    string    `json:"source,omitempty"`
+	Published time.Time `json:"published"`
 }
 
 const (
@@ -33,10 +35,10 @@ const (
 
 var tagRe = regexp.MustCompile(`(?s)<[^>]*>`)
 
-// FetchNews загружает все ленты. Ошибка отдельной ленты не фатальна:
+// Fetch загружает все ленты. Ошибка отдельной ленты не фатальна:
 // новости берутся из остальных, а сбойные ленты попадают в лог.
-func FetchNews(ctx context.Context, client *http.Client, feeds []string) ([]NewsItem, error) {
-	var all []NewsItem
+func Fetch(ctx context.Context, client *http.Client, feeds []string) ([]Item, error) {
+	var all []Item
 	var errs []error
 	for _, feed := range feeds {
 		items, err := fetchFeed(ctx, client, feed)
@@ -58,7 +60,7 @@ func FetchNews(ctx context.Context, client *http.Client, feeds []string) ([]News
 	return all, nil
 }
 
-func fetchFeed(ctx context.Context, client *http.Client, url string) ([]NewsItem, error) {
+func fetchFeed(ctx context.Context, client *http.Client, url string) ([]Item, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -90,7 +92,7 @@ func fetchFeed(ctx context.Context, client *http.Client, url string) ([]NewsItem
 }
 
 // parseFeed поддерживает два самых распространённых формата: RSS 2.0 и Atom.
-func parseFeed(data []byte) ([]NewsItem, error) {
+func parseFeed(data []byte) ([]Item, error) {
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")) // UTF-8 BOM
 
 	var root struct {
@@ -122,15 +124,15 @@ type rssDoc struct {
 	} `xml:"channel"`
 }
 
-func parseRSS(data []byte) ([]NewsItem, error) {
+func parseRSS(data []byte) ([]Item, error) {
 	var doc rssDoc
 	if err := xml.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("разбор RSS: %w", err)
 	}
 	source := feedTitle(doc.Channel.Title)
-	items := make([]NewsItem, 0, len(doc.Channel.Items))
+	items := make([]Item, 0, len(doc.Channel.Items))
 	for _, raw := range doc.Channel.Items {
-		item := NewsItem{
+		item := Item{
 			Title:     cleanText(raw.Title),
 			Link:      strings.TrimSpace(raw.Link),
 			Summary:   truncate(cleanText(raw.Description), maxSummaryRunes),
@@ -160,13 +162,13 @@ type atomDoc struct {
 	} `xml:"entry"`
 }
 
-func parseAtom(data []byte) ([]NewsItem, error) {
+func parseAtom(data []byte) ([]Item, error) {
 	var doc atomDoc
 	if err := xml.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("разбор Atom: %w", err)
 	}
 	source := feedTitle(doc.Title)
-	items := make([]NewsItem, 0, len(doc.Entries))
+	items := make([]Item, 0, len(doc.Entries))
 	for _, raw := range doc.Entries {
 		link := ""
 		for _, l := range raw.Links {
@@ -175,7 +177,7 @@ func parseAtom(data []byte) ([]NewsItem, error) {
 				break
 			}
 		}
-		item := NewsItem{
+		item := Item{
 			Title:     cleanText(raw.Title),
 			Link:      link,
 			Summary:   truncate(cleanText(firstNonEmpty(raw.Summary, raw.Content)), maxSummaryRunes),
@@ -190,20 +192,20 @@ func parseAtom(data []byte) ([]NewsItem, error) {
 	return items, nil
 }
 
-// SelectNews убирает дубли и записи, отсеянные skip, ранжирует новости по
+// Select убирает дубли и записи, отсеянные skip, ранжирует новости по
 // релевантности теме и свежести и возвращает не больше limit штук.
-func SelectNews(items []NewsItem, topic string, limit int, skip func(NewsItem) bool) []NewsItem {
+func Select(items []Item, topic string, limit int, skip func(Item) bool) []Item {
 	stems := topicStems(topic)
 
 	type candidate struct {
-		item  NewsItem
+		item  Item
 		score int
 	}
 
 	seen := make(map[string]struct{}, len(items))
 	candidates := make([]candidate, 0, len(items))
 	for _, it := range items {
-		key := seenKey(it.Link)
+		key := linkKey(it.Link)
 		if key == "" {
 			continue
 		}
@@ -239,7 +241,7 @@ func SelectNews(items []NewsItem, topic string, limit int, skip func(NewsItem) b
 	if limit > 0 && len(candidates) > limit {
 		candidates = candidates[:limit]
 	}
-	out := make([]NewsItem, len(candidates))
+	out := make([]Item, len(candidates))
 	for i, c := range candidates {
 		out[i] = c.item
 	}
@@ -264,7 +266,7 @@ func topicStems(topic string) []string {
 	return stems
 }
 
-func seenKey(link string) string {
+func linkKey(link string) string {
 	return strings.ToLower(strings.TrimSpace(link))
 }
 

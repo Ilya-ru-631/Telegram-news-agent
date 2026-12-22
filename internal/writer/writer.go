@@ -1,4 +1,6 @@
-package main
+// Package writer превращает набор новостей в текст поста: через
+// OpenAI-совместимый LLM API или шаблонный дайджест как запасной вариант.
+package writer
 
 import (
 	"bytes"
@@ -11,11 +13,17 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"newsbot/internal/news"
 )
 
-// maxPostRunes — запас под лимит Telegram в 4096 символов: остаётся место
-// для заголовка черновика и пометки «Опубликовано».
-const maxPostRunes = 3000
+const (
+	// maxPostRunes — запас под лимит Telegram в 4096 символов: остаётся место
+	// для заголовка черновика и пометки «Опубликовано».
+	maxPostRunes = 3000
+	// maxSummaryForLLM ограничивает описание новости в промпте.
+	maxSummaryForLLM = 400
+)
 
 const systemPrompt = `Ты редактор новостного Telegram-канала. По присланным материалам напиши готовый пост на русском языке.
 
@@ -28,8 +36,15 @@ const systemPrompt = `Ты редактор новостного Telegram-кан
 - Уместно 1–3 эмодзи, не больше.
 - Не упоминай, что материалы тебе прислали, и не пиши пояснений к заданию.`
 
-// Writer превращает набор новостей в текст поста. Если задан API-ключ,
-// используется OpenAI-совместимый LLM; иначе (или при сбое) — дайджест по шаблону.
+// Options — параметры LLM. APIKey может быть пустым: тогда Writer всегда
+// отвечает шаблонным дайджестом.
+type Options struct {
+	BaseURL string
+	APIKey  string
+	Model   string
+}
+
+// Writer превращает набор новостей в текст поста.
 type Writer struct {
 	baseURL string
 	apiKey  string
@@ -37,17 +52,25 @@ type Writer struct {
 	client  *http.Client
 }
 
-func NewWriter(cfg Config) *Writer {
+func New(opts Options) *Writer {
+	base := strings.TrimRight(opts.BaseURL, "/")
+	if base == "" {
+		base = "https://api.openai.com/v1"
+	}
+	model := opts.Model
+	if model == "" {
+		model = "gpt-4o-mini"
+	}
 	return &Writer{
-		baseURL: cfg.LLMBaseURL,
-		apiKey:  cfg.LLMAPIKey,
-		model:   cfg.LLMModel,
+		baseURL: base,
+		apiKey:  opts.APIKey,
+		model:   model,
 		client:  &http.Client{Timeout: 90 * time.Second},
 	}
 }
 
 // Write всегда возвращает непустой текст: LLM — лучший вариант, шаблон — страховка.
-func (w *Writer) Write(ctx context.Context, topic string, items []NewsItem) string {
+func (w *Writer) Write(ctx context.Context, topic string, items []news.Item) string {
 	if w.apiKey == "" {
 		return Digest(topic, items)
 	}
@@ -76,7 +99,7 @@ type chatResponse struct {
 	} `json:"choices"`
 }
 
-func (w *Writer) writeWithLLM(ctx context.Context, topic string, items []NewsItem) (string, error) {
+func (w *Writer) writeWithLLM(ctx context.Context, topic string, items []news.Item) (string, error) {
 	system, user := buildPrompt(topic, items)
 	body, err := json.Marshal(chatRequest{
 		Model: w.model,
@@ -108,7 +131,7 @@ func (w *Writer) writeWithLLM(ctx context.Context, topic string, items []NewsIte
 		return "", err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %s: %s", resp.Status, truncate(cleanText(string(raw)), 200))
+		return "", fmt.Errorf("HTTP %s: %s", resp.Status, truncate(strings.TrimSpace(string(raw)), 200))
 	}
 
 	var out chatResponse
@@ -125,7 +148,7 @@ func (w *Writer) writeWithLLM(ctx context.Context, topic string, items []NewsIte
 	return truncate(post, maxPostRunes), nil
 }
 
-func buildPrompt(topic string, items []NewsItem) (system, user string) {
+func buildPrompt(topic string, items []news.Item) (system, user string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Тема: %s\n\nМатериалы:\n", topic)
 	for i, it := range items {
@@ -145,7 +168,7 @@ func buildPrompt(topic string, items []NewsItem) (system, user string) {
 }
 
 // Digest — предсказуемый запасной вариант поста, когда LLM не настроена или недоступна.
-func Digest(topic string, items []NewsItem) string {
+func Digest(topic string, items []news.Item) string {
 	var b strings.Builder
 	if topic != "" {
 		fmt.Fprintf(&b, "📰 Дайджест: %s\n", topic)
@@ -160,4 +183,15 @@ func Digest(topic string, items []NewsItem) string {
 		fmt.Fprintf(&b, "%s\n", it.Link)
 	}
 	return truncate(strings.TrimSpace(b.String()), maxPostRunes)
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	if n <= 1 {
+		return "…"
+	}
+	return strings.TrimRight(string(r[:n-1]), " ") + "…"
 }
