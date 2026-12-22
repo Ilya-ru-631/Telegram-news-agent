@@ -159,12 +159,22 @@ func buildPrompt(topic string, items []news.Item) (system, user string) {
 		if !it.Published.IsZero() {
 			fmt.Fprintf(&b, "Опубликовано: %s\n", it.Published.Format("02.01.2006 15:04"))
 		}
-		if it.Summary != "" {
-			fmt.Fprintf(&b, "Суть: %s\n", truncate(it.Summary, maxSummaryForLLM))
+		if body := itemBody(it); body != "" {
+			fmt.Fprintf(&b, "Суть: %s\n", truncate(body, maxSummaryForLLM))
 		}
 		fmt.Fprintf(&b, "Ссылка: %s\n", it.Link)
 	}
 	return systemPrompt, b.String()
+}
+
+// itemBody выбирает, что показать LLM: полный текст статьи, если он есть,
+// иначе краткое описание из ленты. Переводы строк схлопываются в пробелы.
+func itemBody(it news.Item) string {
+	text := strings.TrimSpace(it.Article)
+	if text == "" {
+		text = strings.TrimSpace(it.Summary)
+	}
+	return strings.Join(strings.Fields(text), " ")
 }
 
 // Digest — предсказуемый запасной вариант поста, когда LLM не настроена или недоступна.

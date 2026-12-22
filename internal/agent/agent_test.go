@@ -719,6 +719,87 @@ func TestStatusAndCancel(t *testing.T) {
 	}
 }
 
+func TestProposeUsesSearchFeedAndFullArticle(t *testing.T) {
+	fake := &fakeTelegram{}
+	tgHandler := fake.handler(t)
+	var gotQuery string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rss":
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Фиксированная лента</title>
+<item>
+  <title>Технологии: новый релиз</title>
+  <link>` + srv.URL + `/article?utm_source=rss</link>
+  <description>Коротко о релизе.</description>
+  <pubDate>Tue, 22 Dec 2026 10:00:00 +0300</pubDate>
+</item>
+</channel></rss>`))
+		case "/search":
+			gotQuery = r.URL.Query().Get("q")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Поиск по теме</title>
+<item>
+  <title>Новые технологии связи</title>
+  <link>` + srv.URL + `/search-article</link>
+  <description>Кратко о связи.</description>
+</item>
+</channel></rss>`))
+		case "/article", "/search-article":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><body><article><p>Полный текст статьи с подробностями, которого нет в кратком описании из ленты.</p></article></body></html>`))
+		default:
+			tgHandler.ServeHTTP(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	store, err := storage.Open(statePath)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	cfg := config.Config{
+		BotToken:      testToken,
+		AdminID:       testAdminID,
+		ChannelID:     testChannel,
+		Topic:         "технологии",
+		Feeds:         []string{srv.URL + "/rss"},
+		SearchFeeds:   []string{srv.URL + "/search?q={query}&hl=ru"},
+		MaxNews:       2,
+		MaxAge:        72 * time.Hour,
+		FetchArticles: true,
+		LLMBaseURL:    "http://unused.invalid",
+		StateFile:     statePath,
+	}
+	a := New(cfg, store)
+	a.tg = telegram.New(testToken, telegram.WithBaseURL(srv.URL))
+	a.feeds = srv.Client()
+
+	admin := &telegram.User{ID: testAdminID, FirstName: "Admin"}
+	a.handleMessage(context.Background(), runCmd(admin))
+	d, _ := waitDraft(t, fake, a)
+
+	if gotQuery != "технологии" {
+		t.Errorf("поисковая лента получила q=%q", gotQuery)
+	}
+	if len(d.Items) != 2 {
+		t.Fatalf("в черновике %d новостей, ожидалось 2 (лента + поиск): %+v", len(d.Items), d.Items)
+	}
+	links := map[string]bool{}
+	for _, it := range d.Items {
+		links[it.Link] = true
+		if !strings.Contains(it.Article, "Полный текст статьи с подробностями") {
+			t.Errorf("для %s не извлечён текст статьи: %q", it.Link, it.Article)
+		}
+	}
+	if !links[srv.URL+"/article"] || !links[srv.URL+"/search-article"] {
+		t.Errorf("ссылки не канонизированы или новость из поиска потеряна: %v", links)
+	}
+	if strings.Contains(d.Post, "utm_source") {
+		t.Errorf("в посте осталась tracking-метка: %s", d.Post)
+	}
+}
+
 func TestFriendlyTelegramError(t *testing.T) {
 	cases := []struct {
 		err  error

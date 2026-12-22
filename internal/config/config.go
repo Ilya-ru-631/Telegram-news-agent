@@ -18,9 +18,11 @@ type Config struct {
 	ChannelID     int64              // канал для публикации; 0 — публиковать в чат администратора
 	Topic         string             // тема по умолчанию
 	Feeds         []string           // RSS/Atom-ленты
+	SearchFeeds   []string           // шаблоны поисковых RSS с {query}
 	MaxNews       int                // сколько новостей брать в один пост
 	MaxAge        time.Duration      // максимальный возраст новости; 0 — без ограничения
 	SourceWeights map[string]float64 // веса источников: домен или часть названия ленты
+	FetchArticles bool               // извлекать полный текст статей по ссылкам
 	LLMBaseURL    string             // база OpenAI-совместимого API
 	LLMAPIKey     string             // ключ LLM; пусто — генерация по шаблону
 	LLMModel      string             // модель
@@ -29,24 +31,26 @@ type Config struct {
 }
 
 const (
-	defaultFeeds  = "https://habr.com/ru/rss/news/?fl=ru,https://3dnews.ru/news/rss/"
-	defaultState  = "data/state.json"
-	defaultMaxAge = 72 * time.Hour
+	defaultFeeds       = "https://habr.com/ru/rss/news/?fl=ru,https://3dnews.ru/news/rss/"
+	defaultSearchFeeds = "https://news.google.com/rss/search?q={query}&hl=ru&gl=RU&ceid=RU:ru"
+	defaultState       = "data/state.json"
+	defaultMaxAge      = 72 * time.Hour
 )
 
 // Load читает окружение и возвращает все ошибки валидации разом,
 // чтобы не запускать бота с половиной настроек.
 func Load() (Config, error) {
 	cfg := Config{
-		BotToken:   strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
-		Topic:      envOr("TOPIC", "технологии"),
-		Feeds:      splitList(envOr("RSS_FEEDS", defaultFeeds)),
-		MaxNews:    5,
-		MaxAge:     defaultMaxAge,
-		LLMBaseURL: strings.TrimRight(envOr("LLM_BASE_URL", "https://api.openai.com/v1"), "/"),
-		LLMAPIKey:  strings.TrimSpace(os.Getenv("LLM_API_KEY")),
-		LLMModel:   envOr("LLM_MODEL", "gpt-4o-mini"),
-		StateFile:  envOr("STATE_FILE", defaultState),
+		BotToken:      strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		Topic:         envOr("TOPIC", "технологии"),
+		Feeds:         splitList(envOr("RSS_FEEDS", defaultFeeds)),
+		MaxNews:       5,
+		MaxAge:        defaultMaxAge,
+		FetchArticles: true,
+		LLMBaseURL:    strings.TrimRight(envOr("LLM_BASE_URL", "https://api.openai.com/v1"), "/"),
+		LLMAPIKey:     strings.TrimSpace(os.Getenv("LLM_API_KEY")),
+		LLMModel:      envOr("LLM_MODEL", "gpt-4o-mini"),
+		StateFile:     envOr("STATE_FILE", defaultState),
 	}
 
 	var errs []error
@@ -103,6 +107,22 @@ func Load() (Config, error) {
 		}
 	}
 
+	searchFeeds, err := parseSearchFeeds(envOr("SEARCH_FEEDS", defaultSearchFeeds))
+	if err != nil {
+		errs = append(errs, fmt.Errorf("SEARCH_FEEDS: %w", err))
+	} else {
+		cfg.SearchFeeds = searchFeeds
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("FETCH_ARTICLES")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("FETCH_ARTICLES=%q: нужно true или false", raw))
+		} else {
+			cfg.FetchArticles = b
+		}
+	}
+
 	if len(cfg.Feeds) == 0 {
 		errs = append(errs, errors.New("RSS_FEEDS пуст: укажите хотя бы одну ленту"))
 	}
@@ -147,6 +167,22 @@ func parseWeights(raw string) (map[string]float64, error) {
 		return nil, nil
 	}
 	return out, nil
+}
+
+// parseSearchFeeds разбирает шаблоны поисковых лент. Значения off, none и «-»
+// отключают поиск по теме; остальные шаблоны обязаны содержать {query}.
+func parseSearchFeeds(raw string) ([]string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off", "none", "-":
+		return nil, nil
+	}
+	feeds := splitList(raw)
+	for _, feed := range feeds {
+		if !strings.Contains(feed, "{query}") {
+			return nil, fmt.Errorf("шаблон %q должен содержать {query}", feed)
+		}
+	}
+	return feeds, nil
 }
 
 func splitList(raw string) []string {

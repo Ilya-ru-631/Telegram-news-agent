@@ -381,7 +381,11 @@ func (a *Agent) propose(ctx context.Context, topic string, interactive bool) {
 		}
 	}
 
-	raw, err := news.Fetch(ctx, a.feeds, a.cfg.Feeds)
+	raw, err := news.Fetch(ctx, a.feeds, news.FetchOptions{
+		Feeds:       a.cfg.Feeds,
+		SearchFeeds: a.cfg.SearchFeeds,
+		Topic:       topic,
+	})
 	if err != nil {
 		fail("Не удалось собрать новости: %v", err)
 		return
@@ -396,6 +400,9 @@ func (a *Agent) propose(ctx context.Context, topic string, interactive bool) {
 	if len(items) == 0 {
 		fail("Новых новостей по теме «%s» нет. Попробуйте позже или смените тему: /run <тема>", topic)
 		return
+	}
+	if a.cfg.FetchArticles {
+		items = news.EnrichArticles(ctx, a.feeds, items)
 	}
 
 	d := storage.Draft{

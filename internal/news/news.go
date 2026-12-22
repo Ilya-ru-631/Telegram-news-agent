@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ type Item struct {
 	Title     string    `json:"title"`
 	Link      string    `json:"link"`
 	Summary   string    `json:"summary,omitempty"`
+	Article   string    `json:"article,omitempty"`
 	Source    string    `json:"source,omitempty"`
 	Published time.Time `json:"published"`
 }
@@ -34,9 +36,23 @@ const (
 
 var tagRe = regexp.MustCompile(`(?s)<[^>]*>`)
 
-// Fetch загружает все ленты. Ошибка отдельной ленты не фатальна:
-// новости берутся из остальных, а сбойные ленты попадают в лог.
-func Fetch(ctx context.Context, client *http.Client, feeds []string) ([]Item, error) {
+// FetchOptions — какие ленты загрузить.
+type FetchOptions struct {
+	Feeds       []string // фиксированные RSS/Atom-ленты
+	SearchFeeds []string // шаблоны поисковых лент; {query} заменяется темой
+	Topic       string   // тема для поисковых лент
+}
+
+// Fetch загружает фиксированные и поисковые ленты по теме. Ошибка отдельной
+// ленты не фатальна: новости берутся из остальных, а сбойные ленты попадают в лог.
+func Fetch(ctx context.Context, client *http.Client, opts FetchOptions) ([]Item, error) {
+	feeds := append([]string(nil), opts.Feeds...)
+	if query := url.QueryEscape(strings.TrimSpace(opts.Topic)); query != "" {
+		for _, tpl := range opts.SearchFeeds {
+			feeds = append(feeds, strings.ReplaceAll(tpl, "{query}", query))
+		}
+	}
+
 	var all []Item
 	var errs []error
 	for _, feed := range feeds {

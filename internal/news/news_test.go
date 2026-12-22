@@ -1,6 +1,9 @@
 package news
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -256,6 +259,173 @@ func TestSourceWeightMatchesSourceName(t *testing.T) {
 	}
 	if got := sourceWeight(Item{Source: "Другое", Link: "https://example.com/1"}, rules); got != 1 {
 		t.Errorf("sourceWeight без совпадения = %v, ожидалось 1", got)
+	}
+}
+
+const searchResultRSS = `<?xml version="1.0"?><rss version="2.0"><channel><title>Поиск</title><item>
+<title>Нейросети научились писать код</title>
+<link>https://example.com/ai?utm_source=search&amp;id=1</link>
+<description>Кратко о нейросетях.</description>
+</item></channel></rss>`
+
+func TestFetchLoadsSearchFeeds(t *testing.T) {
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/fixed":
+			_, _ = w.Write([]byte(sampleRSS))
+		case "/search":
+			gotQuery = r.URL.Query().Get("q")
+			_, _ = w.Write([]byte(searchResultRSS))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	items, err := Fetch(context.Background(), srv.Client(), FetchOptions{
+		Feeds:       []string{srv.URL + "/fixed"},
+		SearchFeeds: []string{srv.URL + "/search?q={query}&hl=ru"},
+		Topic:       "нейросети",
+	})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if gotQuery != "нейросети" {
+		t.Errorf("поисковая лента получила q=%q, ожидалось «нейросети»", gotQuery)
+	}
+	if len(items) != 2 {
+		t.Fatalf("получено %d новостей, ожидалось 2", len(items))
+	}
+	found := false
+	for _, it := range items {
+		if it.Link == "https://example.com/ai?id=1" && it.Source == "Поиск" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("новость из поисковой ленты не найдена или ссылка не канонизирована: %+v", items)
+	}
+}
+
+func TestFetchToleratesBrokenSearchFeed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fixed" {
+			_, _ = w.Write([]byte(sampleRSS))
+			return
+		}
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	items, err := Fetch(context.Background(), srv.Client(), FetchOptions{
+		Feeds:       []string{srv.URL + "/fixed"},
+		SearchFeeds: []string{srv.URL + "/search?q={query}"},
+		Topic:       "нейросети",
+	})
+	if err != nil {
+		t.Fatalf("сбой поисковой ленты не должен быть фатальным: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("получено %d новостей, ожидалась 1 из рабочей ленты", len(items))
+	}
+}
+
+const sampleArticleHTML = `<!DOCTYPE html>
+<html><head><title>Статья</title><style>.x{color:red}</style></head>
+<body>
+<header><p>Меню сайта — очень длинный текст, который не должен попасть в статью.</p></header>
+<nav><a href="/">Главная</a></nav>
+<article>
+  <h1>Заголовок статьи</h1>
+  <p>Короткий.</p>
+  <p>Первый абзац статьи с достаточно длинным текстом &laquo;о главном&raquo;.</p>
+  <p>Читайте также: другой материал, который нам не нужен в тексте.</p>
+  <p>Второй абзац статьи, в котором есть <b>важные</b> подробности и <a href="/x">ссылка</a>.</p>
+  <p>Второй абзац статьи, в котором есть важные подробности и ссылка.</p>
+  <script>alert("не текст");</script>
+</article>
+</body></html>`
+
+func TestFetchArticle(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/good":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(sampleArticleHTML))
+		case "/json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/cp1251":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte{0xff, 0xfe, 0x00})
+		case "/empty":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body><p>Мало.</p></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	text, err := FetchArticle(context.Background(), srv.Client(), srv.URL+"/good")
+	if err != nil {
+		t.Fatalf("FetchArticle: %v", err)
+	}
+	for _, want := range []string{
+		"Первый абзац статьи с достаточно длинным текстом «о главном».",
+		"Второй абзац статьи, в котором есть важные подробности и ссылка.",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("в тексте статьи нет %q:\n%s", want, text)
+		}
+	}
+	for _, unwanted := range []string{"Меню сайта", "Читайте также", "не текст", "Короткий"} {
+		if strings.Contains(text, unwanted) {
+			t.Errorf("в текст статьи попало лишнее %q:\n%s", unwanted, text)
+		}
+	}
+	if n := strings.Count(text, "Второй абзац статьи"); n != 1 {
+		t.Errorf("повторяющийся абзац не убран: %d раз", n)
+	}
+
+	for _, path := range []string{"/missing", "/json", "/cp1251", "/empty"} {
+		if got, err := FetchArticle(context.Background(), srv.Client(), srv.URL+path); err == nil {
+			t.Errorf("FetchArticle(%s) вернул текст %q без ошибки", path, got)
+		}
+	}
+	if _, err := FetchArticle(context.Background(), srv.Client(), "file:///etc/passwd"); err == nil {
+		t.Error("ожидалась ошибка для неподдерживаемой схемы ссылки")
+	}
+}
+
+func TestEnrichArticles(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/good" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(sampleArticleHTML))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	items := []Item{
+		{Title: "Хорошая", Link: srv.URL + "/good", Summary: "Кратко"},
+		{Title: "Плохая", Link: srv.URL + "/bad", Summary: "Запасное описание"},
+	}
+	got := EnrichArticles(context.Background(), srv.Client(), items)
+	if len(got) != 2 {
+		t.Fatalf("получено %d новостей", len(got))
+	}
+	if !strings.Contains(got[0].Article, "Первый абзац статьи") || got[0].Summary != "Кратко" {
+		t.Errorf("текст хорошей статьи не извлечён: %+v", got[0])
+	}
+	if got[1].Article != "" || got[1].Summary != "Запасное описание" {
+		t.Errorf("при сбое должно остаться описание из ленты: %+v", got[1])
+	}
+	if items[0].Article != "" {
+		t.Error("EnrichArticles изменил исходный срез")
 	}
 }
 
