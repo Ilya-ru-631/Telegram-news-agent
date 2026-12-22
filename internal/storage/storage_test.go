@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -78,14 +79,22 @@ func TestStorePersistsState(t *testing.T) {
 		t.Errorf("Offset = %d, ожидалось 555", s2.Offset())
 	}
 
-	if err := s2.SetDraftPost(d.ID, "Новый текст"); err != nil {
+	updated, err := s2.SetDraftPost(d.ID, "Новый текст")
+	if err != nil {
 		t.Fatalf("SetDraftPost: %v", err)
 	}
-	if updated, _ := s2.Draft(d.ID); updated.Post != "Новый текст" {
-		t.Errorf("Post = %q, ожидался новый текст", updated.Post)
+	if updated.Post != "Новый текст" {
+		t.Errorf("SetDraftPost вернул Post = %q", updated.Post)
 	}
-	if err := s2.DeleteDraft(d.ID); err != nil {
-		t.Fatalf("DeleteDraft: %v", err)
+	if again, _ := s2.Draft(d.ID); again.Post != "Новый текст" {
+		t.Errorf("Post = %q, ожидался новый текст", again.Post)
+	}
+	removed, err := s2.CancelDraft(d.ID)
+	if err != nil {
+		t.Fatalf("CancelDraft: %v", err)
+	}
+	if removed.ID != d.ID {
+		t.Errorf("CancelDraft вернул чужой черновик: %+v", removed)
 	}
 	if _, ok := s2.Draft(d.ID); ok {
 		t.Error("черновик не удалён")
@@ -157,6 +166,193 @@ func TestStoreCapsSeenLinks(t *testing.T) {
 	}
 	if _, seen := reopened.Stats(); seen != MaxSeen {
 		t.Errorf("после перезапуска хранится %d ссылок, ожидалось %d", seen, MaxSeen)
+	}
+}
+
+func TestStoreDraftLifecycle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	d := Draft{ID: "d1", Topic: "технологии", Post: "Текст", CreatedAt: time.Now(), ChatID: 42, MessageID: 7}
+	if err := s.PutDraft(d); err != nil {
+		t.Fatalf("PutDraft: %v", err)
+	}
+
+	// Планирование.
+	at := time.Now().Add(time.Hour).Truncate(time.Second)
+	scheduled, err := s.ScheduleDraft(d.ID, at)
+	if err != nil {
+		t.Fatalf("ScheduleDraft: %v", err)
+	}
+	if !scheduled.PublishAt.Equal(at) {
+		t.Errorf("PublishAt = %s, ожидалось %s", scheduled.PublishAt, at)
+	}
+	if due := s.DueDrafts(at.Add(-time.Second)); len(due) != 0 {
+		t.Errorf("черновик попал в due раньше времени: %+v", due)
+	}
+	if due := s.DueDrafts(at); len(due) != 1 || due[0].ID != d.ID {
+		t.Errorf("DueDrafts = %+v", due)
+	}
+
+	// Захват на публикацию: второй захват и любые правки заблокированы.
+	claimed, err := s.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatalf("ClaimDraft: %v", err)
+	}
+	if claimed.Status != StatusPublishing {
+		t.Errorf("Status = %q, ожидался %q", claimed.Status, StatusPublishing)
+	}
+	if _, err := s.ClaimDraft(d.ID); !errors.Is(err, ErrBusy) {
+		t.Errorf("повторный ClaimDraft: %v, ожидалась ErrBusy", err)
+	}
+	if _, err := s.SetDraftPost(d.ID, "правка"); !errors.Is(err, ErrBusy) {
+		t.Errorf("SetDraftPost во время публикации: %v, ожидалась ErrBusy", err)
+	}
+	if _, err := s.ScheduleDraft(d.ID, at.Add(time.Hour)); !errors.Is(err, ErrBusy) {
+		t.Errorf("ScheduleDraft во время публикации: %v, ожидалась ErrBusy", err)
+	}
+	if _, err := s.CancelDraft(d.ID); !errors.Is(err, ErrBusy) {
+		t.Errorf("CancelDraft во время публикации: %v, ожидалась ErrBusy", err)
+	}
+	if due := s.DueDrafts(at.Add(time.Hour)); len(due) != 0 {
+		t.Errorf("публикуемый черновик не должен попадать в DueDrafts: %+v", due)
+	}
+
+	// Неудачная публикация: черновик возвращается в активные без расписания.
+	if err := s.ReleaseDraft(d.ID); err != nil {
+		t.Fatalf("ReleaseDraft: %v", err)
+	}
+	released, _ := s.Draft(d.ID)
+	if released.Status != StatusActive || !released.PublishAt.IsZero() {
+		t.Errorf("после ReleaseDraft: status=%q publishAt=%s", released.Status, released.PublishAt)
+	}
+	if due := s.DueDrafts(at.Add(time.Hour)); len(due) != 0 {
+		t.Errorf("после ReleaseDraft расписание должно быть снято: %+v", due)
+	}
+
+	// Успешная публикация удаляет черновик.
+	if _, err := s.ClaimDraft(d.ID); err != nil {
+		t.Fatalf("ClaimDraft: %v", err)
+	}
+	if err := s.FinishDraft(d.ID); err != nil {
+		t.Fatalf("FinishDraft: %v", err)
+	}
+	if _, ok := s.Draft(d.ID); ok {
+		t.Error("после FinishDraft черновик остался")
+	}
+
+	for _, err := range []error{
+		func() error { _, err := s.ClaimDraft("нет"); return err }(),
+		func() error { _, err := s.CancelDraft("нет"); return err }(),
+		func() error { _, err := s.SetDraftPost("нет", "x"); return err }(),
+		func() error { _, err := s.ScheduleDraft("нет", at); return err }(),
+	} {
+		if !errors.Is(err, ErrNotFound) {
+			t.Errorf("ожидалась ErrNotFound, получено %v", err)
+		}
+	}
+}
+
+func TestStoreRecoverStuck(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	now := time.Now()
+	if err := s.PutDraft(Draft{ID: "active", CreatedAt: now, PublishAt: now.Add(-time.Minute)}); err != nil {
+		t.Fatalf("PutDraft: %v", err)
+	}
+	if err := s.PutDraft(Draft{ID: "stuck", CreatedAt: now, PublishAt: now.Add(-time.Minute), Status: StatusPublishing}); err != nil {
+		t.Fatalf("PutDraft: %v", err)
+	}
+
+	if due := s.DueDrafts(now); len(due) != 1 || due[0].ID != "active" {
+		t.Fatalf("DueDrafts = %+v, ожидался только active", due)
+	}
+
+	stuck, err := s.RecoverStuck()
+	if err != nil {
+		t.Fatalf("RecoverStuck: %v", err)
+	}
+	if len(stuck) != 1 || stuck[0].ID != "stuck" {
+		t.Fatalf("RecoverStuck вернул %+v", stuck)
+	}
+	if stuck[0].Status != StatusActive || !stuck[0].PublishAt.IsZero() {
+		t.Errorf("застрявший черновик не сброшен: %+v", stuck[0])
+	}
+
+	// После перезапуска состояние сохраняется: застрявший черновик не опубликуется сам.
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	got, ok := reopened.Draft("stuck")
+	if !ok || got.Status != StatusActive || !got.PublishAt.IsZero() {
+		t.Errorf("после перезапуска: ok=%v draft=%+v", ok, got)
+	}
+	if due := reopened.DueDrafts(now); len(due) != 1 || due[0].ID != "active" {
+		t.Errorf("после восстановления DueDrafts = %+v", due)
+	}
+	if stuck, err := reopened.RecoverStuck(); err != nil || len(stuck) != 0 {
+		t.Errorf("повторный RecoverStuck: %+v, %v", stuck, err)
+	}
+}
+
+func TestStoreQueries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	now := time.Now()
+	older := Draft{ID: "older", CreatedAt: now.Add(-time.Minute), ChatID: 42, MessageID: 10}
+	newer := Draft{ID: "newer", CreatedAt: now, ChatID: 42, MessageID: 11}
+	for _, d := range []Draft{newer, older} {
+		if err := s.PutDraft(d); err != nil {
+			t.Fatalf("PutDraft: %v", err)
+		}
+	}
+
+	drafts := s.Drafts()
+	if len(drafts) != 2 || drafts[0].ID != "older" || drafts[1].ID != "newer" {
+		t.Errorf("Drafts() = %+v, ожидались older, newer", drafts)
+	}
+	if d, ok := s.DraftByMessage(42, 11); !ok || d.ID != "newer" {
+		t.Errorf("DraftByMessage = %+v, %v", d, ok)
+	}
+	if _, ok := s.DraftByMessage(42, 999); ok {
+		t.Error("DraftByMessage нашёл несуществующее сообщение")
+	}
+	if _, ok := s.DraftByMessage(7, 11); ok {
+		t.Error("DraftByMessage не проверил chatID")
+	}
+}
+
+func TestStoreScheduledDraftOutlivesTTL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	now := time.Now()
+	if err := s.PutDraft(Draft{
+		ID:        "scheduled",
+		CreatedAt: now.Add(-23 * time.Hour),
+		PublishAt: now.Add(30 * time.Minute),
+	}); err != nil {
+		t.Fatalf("PutDraft: %v", err)
+	}
+	if _, ok := s.Draft("scheduled"); !ok {
+		t.Error("отложенный черновик удалён раньше времени публикации")
+	}
+	if err := s.PutDraft(Draft{ID: "expired", CreatedAt: now.Add(-DraftTTL - time.Minute)}); err != nil {
+		t.Fatalf("PutDraft: %v", err)
+	}
+	if _, ok := s.Draft("expired"); ok {
+		t.Error("просроченный черновик без расписания не удалён")
 	}
 }
 
