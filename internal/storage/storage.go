@@ -19,12 +19,28 @@ import (
 )
 
 const (
-	// DraftTTL — сколько живёт необработанный черновик.
+	// DraftTTL — сколько живёт черновик без расписания (или после назначенного
+	// времени публикации, если черновик отложен).
 	DraftTTL = 24 * time.Hour
 	// SeenTTL — сколько помним использованную ссылку, если записей больше MaxSeen.
 	SeenTTL = 7 * 24 * time.Hour
 	// MaxSeen — сколько ссылок держим в памяти максимум.
 	MaxSeen = 1000
+)
+
+const (
+	// StatusActive — обычный черновик: его можно редактировать, откладывать, публиковать.
+	StatusActive = ""
+	// StatusPublishing — отправка уже начата. Такой черновик нельзя редактировать
+	// или отменить, и он не будет отправлен повторно, пока попытка не завершится.
+	StatusPublishing = "publishing"
+)
+
+var (
+	// ErrNotFound — черновика с таким id нет (уже опубликован, отклонён или истёк).
+	ErrNotFound = errors.New("черновик не найден")
+	// ErrBusy — черновик прямо сейчас публикуется.
+	ErrBusy = errors.New("черновик уже публикуется")
 )
 
 // Draft — черновик поста, отправленный администратору и ожидающий решения.
@@ -36,6 +52,10 @@ type Draft struct {
 	CreatedAt time.Time   `json:"created_at"`
 	ChatID    int64       `json:"chat_id"`
 	MessageID int64       `json:"message_id"`
+	// PublishAt — время отложенной публикации; нулевое значение — без расписания.
+	PublishAt time.Time `json:"publish_at"`
+	// Status — StatusActive или StatusPublishing.
+	Status string `json:"status,omitempty"`
 }
 
 type state struct {
@@ -145,20 +165,141 @@ func (s *Store) Draft(id string) (Draft, bool) {
 	return cloneDraft(*d), true
 }
 
-// SetDraftPost заменяет текст черновика (например, после «Переписать»).
-func (s *Store) SetDraftPost(id, post string) error {
+// Drafts возвращает копии всех черновиков, старые первыми.
+func (s *Store) Drafts() []Draft {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Draft, 0, len(s.state.Drafts))
+	for _, d := range s.state.Drafts {
+		out = append(out, cloneDraft(*d))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// DraftByMessage находит черновик по сообщению, на которое ответил администратор.
+func (s *Store) DraftByMessage(chatID, messageID int64) (Draft, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.state.Drafts {
+		if d.ChatID == chatID && d.MessageID == messageID {
+			return cloneDraft(*d), true
+		}
+	}
+	return Draft{}, false
+}
+
+// DueDrafts возвращает активные черновики, время публикации которых наступило.
+func (s *Store) DueDrafts(now time.Time) []Draft {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Draft
+	for _, d := range s.state.Drafts {
+		if d.Status == StatusActive && !d.PublishAt.IsZero() && !d.PublishAt.After(now) {
+			out = append(out, cloneDraft(*d))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PublishAt.Before(out[j].PublishAt) })
+	return out
+}
+
+// SetDraftPost заменяет текст активного черновика (правка ответом или «Переписать»).
+func (s *Store) SetDraftPost(id, post string) (Draft, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.activeLocked(id)
+	if err != nil {
+		return Draft{}, err
+	}
+	prev := d.Post
+	d.Post = post
+	if err := s.saveLocked(); err != nil {
+		d.Post = prev
+		return Draft{}, err
+	}
+	return cloneDraft(*d), nil
+}
+
+// ScheduleDraft назначает время публикации активного черновика.
+func (s *Store) ScheduleDraft(id string, at time.Time) (Draft, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.activeLocked(id)
+	if err != nil {
+		return Draft{}, err
+	}
+	prev := d.PublishAt
+	d.PublishAt = at
+	if err := s.saveLocked(); err != nil {
+		d.PublishAt = prev
+		return Draft{}, err
+	}
+	return cloneDraft(*d), nil
+}
+
+// ClaimDraft атомарно помечает активный черновик как публикуемый. Если черновик
+// уже публикуется, возвращается ErrBusy — это защищает от двойной отправки.
+func (s *Store) ClaimDraft(id string) (Draft, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.activeLocked(id)
+	if err != nil {
+		return Draft{}, err
+	}
+	d.Status = StatusPublishing
+	if err := s.saveLocked(); err != nil {
+		d.Status = StatusActive
+		return Draft{}, err
+	}
+	return cloneDraft(*d), nil
+}
+
+// ReleaseDraft возвращает черновик в активные после неудачной публикации и
+// снимает расписание, чтобы планировщик не повторял попытку бесконечно.
+func (s *Store) ReleaseDraft(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.state.Drafts[id]
 	if !ok {
 		return nil
 	}
-	d.Post = post
-	return s.saveLocked()
+	if d.Status == StatusActive && d.PublishAt.IsZero() {
+		return nil
+	}
+	prevStatus, prevAt := d.Status, d.PublishAt
+	d.Status = StatusActive
+	d.PublishAt = time.Time{}
+	if err := s.saveLocked(); err != nil {
+		d.Status, d.PublishAt = prevStatus, prevAt
+		return err
+	}
+	return nil
 }
 
-// DeleteDraft удаляет черновик после публикации или отклонения.
-func (s *Store) DeleteDraft(id string) error {
+// CancelDraft удаляет активный черновик (кнопка «Отклонить» или /cancel).
+func (s *Store) CancelDraft(id string) (Draft, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.activeLocked(id)
+	if err != nil {
+		return Draft{}, err
+	}
+	cp := cloneDraft(*d)
+	delete(s.state.Drafts, id)
+	if err := s.saveLocked(); err != nil {
+		s.state.Drafts[id] = d
+		return Draft{}, err
+	}
+	return cp, nil
+}
+
+// FinishDraft удаляет черновик после успешной публикации.
+func (s *Store) FinishDraft(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.state.Drafts[id]; !ok {
@@ -168,6 +309,28 @@ func (s *Store) DeleteDraft(id string) error {
 	return s.saveLocked()
 }
 
+// RecoverStuck возвращает в активные черновики, застрявшие в статусе
+// «публикуется» (например, из-за перезапуска посреди отправки), и снимает с них
+// расписание: решать, публиковать ли повторно, должен администратор.
+func (s *Store) RecoverStuck() ([]Draft, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var stuck []Draft
+	for _, d := range s.state.Drafts {
+		if d.Status != StatusPublishing {
+			continue
+		}
+		d.Status = StatusActive
+		d.PublishAt = time.Time{}
+		stuck = append(stuck, cloneDraft(*d))
+	}
+	if len(stuck) == 0 {
+		return nil, nil
+	}
+	sort.Slice(stuck, func(i, j int) bool { return stuck[i].CreatedAt.Before(stuck[j].CreatedAt) })
+	return stuck, s.saveLocked()
+}
+
 // Stats возвращает число черновиков и запомненных ссылок — для логов и диагностики.
 func (s *Store) Stats() (drafts, seen int) {
 	s.mu.Lock()
@@ -175,11 +338,28 @@ func (s *Store) Stats() (drafts, seen int) {
 	return len(s.state.Drafts), len(s.state.Seen)
 }
 
+func (s *Store) activeLocked(id string) (*Draft, error) {
+	d, ok := s.state.Drafts[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if d.Status == StatusPublishing {
+		return nil, ErrBusy
+	}
+	return d, nil
+}
+
 // pruneLocked убирает просроченные черновики и старые ссылки.
 func (s *Store) pruneLocked(now time.Time) {
-	draftCutoff := now.Add(-DraftTTL)
 	for id, d := range s.state.Drafts {
-		if d.CreatedAt.Before(draftCutoff) {
+		deadline := d.CreatedAt.Add(DraftTTL)
+		// Отложенный черновик живёт до назначенного времени плюс обычный TTL.
+		if !d.PublishAt.IsZero() {
+			if scheduled := d.PublishAt.Add(DraftTTL); scheduled.After(deadline) {
+				deadline = scheduled
+			}
+		}
+		if now.After(deadline) {
 			delete(s.state.Drafts, id)
 		}
 	}

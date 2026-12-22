@@ -45,6 +45,20 @@ func New(token string, opts ...Option) *Client {
 	return c
 }
 
+// APIError — ошибка, которую вернул сам Telegram Bot API (ok=false).
+type APIError struct {
+	Method      string
+	Code        int
+	Description string
+}
+
+func (e *APIError) Error() string {
+	if e.Code != 0 {
+		return fmt.Sprintf("%s: %s (код %d)", e.Method, e.Description, e.Code)
+	}
+	return fmt.Sprintf("%s: %s", e.Method, e.Description)
+}
+
 // Call вызывает произвольный метод Bot API и разбирает поле result в out.
 func (c *Client) Call(ctx context.Context, method string, payload, out any) error {
 	body, err := json.Marshal(payload)
@@ -70,6 +84,7 @@ func (c *Client) Call(ctx context.Context, method string, payload, out any) erro
 	}
 	var apiResp struct {
 		OK          bool            `json:"ok"`
+		ErrorCode   int             `json:"error_code"`
 		Description string          `json:"description"`
 		Result      json.RawMessage `json:"result"`
 	}
@@ -77,7 +92,7 @@ func (c *Client) Call(ctx context.Context, method string, payload, out any) erro
 		return fmt.Errorf("%s: неожиданный ответ сервера (%s)", method, truncate(string(raw), 200))
 	}
 	if !apiResp.OK {
-		return fmt.Errorf("%s: %s", method, apiResp.Description)
+		return &APIError{Method: method, Code: apiResp.ErrorCode, Description: apiResp.Description}
 	}
 	if out != nil && len(apiResp.Result) > 0 {
 		if err := json.Unmarshal(apiResp.Result, out); err != nil {
@@ -100,11 +115,12 @@ type Chat struct {
 }
 
 type Message struct {
-	MessageID int64  `json:"message_id"`
-	From      *User  `json:"from"`
-	Chat      Chat   `json:"chat"`
-	Date      int64  `json:"date"`
-	Text      string `json:"text"`
+	MessageID      int64    `json:"message_id"`
+	From           *User    `json:"from"`
+	Chat           Chat     `json:"chat"`
+	Date           int64    `json:"date"`
+	Text           string   `json:"text"`
+	ReplyToMessage *Message `json:"reply_to_message,omitempty"`
 }
 
 type CallbackQuery struct {

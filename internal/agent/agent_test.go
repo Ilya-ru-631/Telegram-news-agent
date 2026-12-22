@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,28 +39,37 @@ const testRSS = `<?xml version="1.0" encoding="UTF-8"?>
 
 // fakeTelegram изображает Telegram Bot API и RSS-ленту, записывая все вызовы.
 type fakeTelegram struct {
-	mu     sync.Mutex
-	calls  []fakeCall
-	nextID int64
+	mu          sync.Mutex
+	calls       []fakeCall
+	nextID      int64
+	failChannel bool // sendMessage в канал отвечает 403
 }
 
 type fakeCall struct {
 	method string
 	body   map[string]any
+	failed bool
 }
 
-func (f *fakeTelegram) record(method string, body map[string]any) {
+func (f *fakeTelegram) record(method string, body map[string]any, failed bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, fakeCall{method: method, body: body})
+	f.calls = append(f.calls, fakeCall{method: method, body: body, failed: failed})
 }
 
+func (f *fakeTelegram) setFailChannel(fail bool) {
+	f.mu.Lock()
+	f.failChannel = fail
+	f.mu.Unlock()
+}
+
+// find возвращает только успешные вызовы метода.
 func (f *fakeTelegram) find(method string, match func(body map[string]any) bool) []map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []map[string]any
 	for _, c := range f.calls {
-		if c.method == method && (match == nil || match(c.body)) {
+		if c.method == method && !c.failed && (match == nil || match(c.body)) {
 			out = append(out, c.body)
 		}
 	}
@@ -82,7 +93,16 @@ func (f *fakeTelegram) handler(t *testing.T) http.HandlerFunc {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("декодирование вызова %s: %v", method, err)
 		}
-		f.record(method, body)
+
+		f.mu.Lock()
+		failed := method == "sendMessage" && f.failChannel && chatIDOf(body) == testChannel
+		f.mu.Unlock()
+		f.record(method, body, failed)
+		if failed {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":403,"description":"Forbidden: bot is not a member of the channel chat"}`))
+			return
+		}
 
 		switch method {
 		case "sendMessage":
@@ -181,7 +201,7 @@ func TestApprovalFlow(t *testing.T) {
 	d, draftMsg := waitDraft(t, fake, a)
 
 	rawKeyboard, _ := json.Marshal(draftMsg["reply_markup"])
-	for _, action := range []string{actionPublish, actionRegenerate, actionReject} {
+	for _, action := range []string{actionPublish, actionRegenerate, actionReject, actionLater} {
 		if !strings.Contains(string(rawKeyboard), `"`+action+":"+d.ID+`"`) {
 			t.Errorf("в клавиатуре нет кнопки %s:%s: %s", action, d.ID, rawKeyboard)
 		}
@@ -327,4 +347,391 @@ func TestSeenLinksSurviveRestart(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("после перезапуска бот предложил уже использованную новость")
+}
+
+func TestEditDraftByReply(t *testing.T) {
+	fake := &fakeTelegram{}
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+
+	a := newTestAgent(t, srv, filepath.Join(t.TempDir(), "state.json"))
+	ctx := context.Background()
+	admin := &telegram.User{ID: testAdminID, FirstName: "Admin"}
+
+	a.handleMessage(ctx, runCmd(admin))
+	d, _ := waitDraft(t, fake, a)
+
+	reply := func(text string, to int64) *telegram.Message {
+		return &telegram.Message{
+			From:           admin,
+			Chat:           telegram.Chat{ID: testAdminID},
+			Date:           time.Now().Unix(),
+			Text:           text,
+			ReplyToMessage: &telegram.Message{MessageID: to, Chat: telegram.Chat{ID: testAdminID}},
+		}
+	}
+
+	// Правка текста ответом на сообщение черновика.
+	a.handleMessage(ctx, reply("Мой отредактированный пост", d.MessageID))
+	updated, ok := a.store.Draft(d.ID)
+	if !ok || updated.Post != "Мой отредактированный пост" {
+		t.Fatalf("правка не сохранилась: ok=%v post=%q", ok, updated.Post)
+	}
+	edits := fake.find("editMessageText", func(b map[string]any) bool { return chatIDOf(b) == testAdminID })
+	if len(edits) == 0 {
+		t.Fatal("сообщение черновика не обновлено")
+	}
+	last := edits[len(edits)-1]
+	if text, _ := last["text"].(string); !strings.Contains(text, "Мой отредактированный пост") {
+		t.Errorf("в обновлённом сообщении нет нового текста: %q", text)
+	}
+	rawKeys, _ := json.Marshal(last["reply_markup"])
+	if !strings.Contains(string(rawKeys), actionPublish+":"+d.ID) {
+		t.Errorf("после правки пропала клавиатура черновика: %s", rawKeys)
+	}
+
+	// Слишком длинный текст отклоняется, черновик не меняется.
+	a.handleMessage(ctx, reply(strings.Repeat("я", maxEditedPostRunes+1), d.MessageID))
+	if after, _ := a.store.Draft(d.ID); after.Post != "Мой отредактированный пост" {
+		t.Error("слишком длинный текст изменил черновик")
+	}
+	warnings := fake.find("sendMessage", func(b map[string]any) bool {
+		text, _ := b["text"].(string)
+		return chatIDOf(b) == testAdminID && strings.Contains(text, "слишком длинный")
+	})
+	if len(warnings) != 1 {
+		t.Errorf("ожидалось одно предупреждение о длине, получено %d", len(warnings))
+	}
+
+	// Ответ на постороннее сообщение ничего не меняет.
+	a.handleMessage(ctx, reply("Не трогай это", 9999))
+	if after, _ := a.store.Draft(d.ID); after.Post != "Мой отредактированный пост" {
+		t.Error("ответ на постороннее сообщение изменил черновик")
+	}
+}
+
+func TestSnoozeAndScheduledPublish(t *testing.T) {
+	fake := &fakeTelegram{}
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+
+	a := newTestAgent(t, srv, filepath.Join(t.TempDir(), "state.json"))
+	ctx := context.Background()
+	admin := &telegram.User{ID: testAdminID, FirstName: "Admin"}
+
+	a.handleMessage(ctx, runCmd(admin))
+	d, _ := waitDraft(t, fake, a)
+	draftMessage := &telegram.Message{MessageID: d.MessageID, Chat: telegram.Chat{ID: testAdminID}}
+	click := func(id, data string) {
+		a.handleCallback(ctx, &telegram.CallbackQuery{ID: id, From: *admin, Message: draftMessage, Data: data})
+	}
+
+	// Кнопка «Отложить» показывает варианты времени, черновик не меняется.
+	click("cb-later", actionLater+":"+d.ID)
+	if afterMenu, _ := a.store.Draft(d.ID); !afterMenu.PublishAt.IsZero() {
+		t.Fatal("меню отложенной публикации не должно менять расписание")
+	}
+	edits := fake.find("editMessageText", func(b map[string]any) bool { return chatIDOf(b) == testAdminID })
+	if len(edits) == 0 {
+		t.Fatal("меню выбора времени не отправлено")
+	}
+	menu := edits[len(edits)-1]
+	if text, _ := menu["text"].(string); !strings.Contains(text, "Когда опубликовать") {
+		t.Errorf("нет меню выбора времени: %q", text)
+	}
+	rawMenu, _ := json.Marshal(menu["reply_markup"])
+	for _, opt := range snoozeOptions {
+		want := fmt.Sprintf(`%s:%s:%d`, actionSnooze, d.ID, opt.minutes)
+		if !strings.Contains(string(rawMenu), want) {
+			t.Errorf("в меню нет кнопки %s: %s", want, rawMenu)
+		}
+	}
+
+	// Недопустимый вариант времени отклоняется.
+	click("cb-bad", actionSnooze+":"+d.ID+":17")
+	if afterBad, _ := a.store.Draft(d.ID); !afterBad.PublishAt.IsZero() {
+		t.Fatal("произвольное время из callback_data было принято")
+	}
+
+	// Откладываем на час.
+	click("cb-snooze", fmt.Sprintf("%s:%s:%d", actionSnooze, d.ID, 60))
+	scheduled, _ := a.store.Draft(d.ID)
+	if in := time.Until(scheduled.PublishAt); in < 55*time.Minute || in > 61*time.Minute {
+		t.Fatalf("неожиданное время публикации: %s", scheduled.PublishAt)
+	}
+	edits = fake.find("editMessageText", func(b map[string]any) bool { return chatIDOf(b) == testAdminID })
+	if text, _ := edits[len(edits)-1]["text"].(string); !strings.Contains(text, "Отложено до") {
+		t.Errorf("в сообщении нет пометки об отложенной публикации: %q", text)
+	}
+
+	// До назначенного времени планировщик ничего не публикует.
+	a.publishDue(ctx, time.Now())
+	if got := fake.find("sendMessage", func(b map[string]any) bool { return chatIDOf(b) == testChannel }); len(got) != 0 {
+		t.Fatal("пост опубликован раньше времени")
+	}
+
+	// В назначенное время — ровно одна публикация, повторный тик ничего не делает.
+	due := scheduled.PublishAt.Add(time.Second)
+	a.publishDue(ctx, due)
+	a.publishDue(ctx, due.Add(time.Minute))
+	published := fake.find("sendMessage", func(b map[string]any) bool { return chatIDOf(b) == testChannel })
+	if len(published) != 1 {
+		t.Fatalf("опубликовано %d сообщений, ожидалось 1", len(published))
+	}
+	if _, ok := a.store.Draft(d.ID); ok {
+		t.Error("черновик не закрыт после отложенной публикации")
+	}
+	edits = fake.find("editMessageText", func(b map[string]any) bool { return chatIDOf(b) == testAdminID })
+	if text, _ := edits[len(edits)-1]["text"].(string); !strings.Contains(text, "по расписанию") {
+		t.Errorf("в сообщении нет пометки о публикации по расписанию: %q", text)
+	}
+}
+
+func TestPublishFailureKeepsDraft(t *testing.T) {
+	fake := &fakeTelegram{}
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+
+	a := newTestAgent(t, srv, filepath.Join(t.TempDir(), "state.json"))
+	ctx := context.Background()
+	admin := &telegram.User{ID: testAdminID, FirstName: "Admin"}
+
+	a.handleMessage(ctx, runCmd(admin))
+	d, _ := waitDraft(t, fake, a)
+	draftMessage := &telegram.Message{MessageID: d.MessageID, Chat: telegram.Chat{ID: testAdminID}}
+
+	// Telegram отвечает 403: пост не уходит, черновик остаётся активным.
+	fake.setFailChannel(true)
+	a.handleCallback(ctx, &telegram.CallbackQuery{ID: "cb-fail", From: *admin, Message: draftMessage, Data: actionPublish + ":" + d.ID})
+
+	if published := fake.find("sendMessage", func(b map[string]any) bool { return chatIDOf(b) == testChannel }); len(published) != 0 {
+		t.Fatal("неудачная отправка засчитана как публикация")
+	}
+	still, ok := a.store.Draft(d.ID)
+	if !ok {
+		t.Fatal("черновик пропал после неудачной публикации")
+	}
+	if still.Status != storage.StatusActive {
+		t.Errorf("статус после неудачной публикации = %q, ожидался активный", still.Status)
+	}
+	alerts := fake.find("answerCallbackQuery", nil)
+	if len(alerts) == 0 {
+		t.Fatal("администратор не получил ответ на нажатие")
+	}
+	lastAlert := alerts[len(alerts)-1]
+	if lastAlert["show_alert"] != true {
+		t.Errorf("ошибка публикации должна показываться всплывающим окном: %v", lastAlert)
+	}
+	if text, _ := lastAlert["text"].(string); !strings.Contains(text, "403") || !strings.Contains(text, "администратором") {
+		t.Errorf("неожиданный текст ошибки: %q", text)
+	}
+
+	// Повторная попытка после устранения проблемы проходит.
+	fake.setFailChannel(false)
+	a.handleCallback(ctx, &telegram.CallbackQuery{ID: "cb-ok", From: *admin, Message: draftMessage, Data: actionPublish + ":" + d.ID})
+	published := fake.find("sendMessage", func(b map[string]any) bool { return chatIDOf(b) == testChannel })
+	if len(published) != 1 {
+		t.Fatalf("после повтора опубликовано %d сообщений, ожидалось 1", len(published))
+	}
+	if _, ok := a.store.Draft(d.ID); ok {
+		t.Error("черновик не удалён после успешной публикации")
+	}
+}
+
+func TestScheduledPublishFailureNotifiesAdmin(t *testing.T) {
+	fake := &fakeTelegram{}
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+
+	a := newTestAgent(t, srv, filepath.Join(t.TempDir(), "state.json"))
+	ctx := context.Background()
+	admin := &telegram.User{ID: testAdminID, FirstName: "Admin"}
+
+	a.handleMessage(ctx, runCmd(admin))
+	d, _ := waitDraft(t, fake, a)
+	a.handleCallback(ctx, &telegram.CallbackQuery{
+		ID: "cb-snooze", From: *admin,
+		Message: &telegram.Message{MessageID: d.MessageID, Chat: telegram.Chat{ID: testAdminID}},
+		Data:    fmt.Sprintf("%s:%s:%d", actionSnooze, d.ID, 60),
+	})
+	scheduled, _ := a.store.Draft(d.ID)
+
+	// В момент публикации Telegram недоступен.
+	fake.setFailChannel(true)
+	a.publishDue(ctx, scheduled.PublishAt.Add(time.Second))
+
+	still, ok := a.store.Draft(d.ID)
+	if !ok || still.Status != storage.StatusActive || !still.PublishAt.IsZero() {
+		t.Fatalf("после сбоя черновик должен стать активным без расписания: ok=%v %+v", ok, still)
+	}
+	warn := fake.find("sendMessage", func(b map[string]any) bool {
+		text, _ := b["text"].(string)
+		return chatIDOf(b) == testAdminID && strings.Contains(text, "Не удалось опубликовать по расписанию")
+	})
+	if len(warn) != 1 {
+		t.Fatalf("администратор не уведомлён о сбое: %d сообщений", len(warn))
+	}
+	// Планировщик не повторяет попытку бесконечно.
+	a.publishDue(ctx, scheduled.PublishAt.Add(2*time.Second))
+	if published := fake.find("sendMessage", func(b map[string]any) bool { return chatIDOf(b) == testChannel }); len(published) != 0 {
+		t.Error("после сбоя планировщик повторил отправку")
+	}
+}
+
+func TestStuckPublishingRecoveredOnStart(t *testing.T) {
+	fake := &fakeTelegram{}
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	// Имитируем падение посреди отправки: в состоянии черновик помечен как публикуемый.
+	seed, err := storage.Open(statePath)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	const id = "5tuck001"
+	if err := seed.PutDraft(storage.Draft{
+		ID:        id,
+		Topic:     "технологии",
+		Post:      "Готовый пост",
+		CreatedAt: time.Now(),
+		ChatID:    testAdminID,
+		MessageID: 500,
+		PublishAt: time.Now().Add(-time.Minute),
+		Status:    storage.StatusPublishing,
+	}); err != nil {
+		t.Fatalf("PutDraft: %v", err)
+	}
+
+	a := newTestAgent(t, srv, statePath)
+	ctx := context.Background()
+
+	// Запуск: черновик возвращается в активные, расписание снято, администратор предупреждён.
+	a.recoverStuck(ctx)
+	recovered, ok := a.store.Draft(id)
+	if !ok || recovered.Status != storage.StatusActive || !recovered.PublishAt.IsZero() {
+		t.Fatalf("черновик не восстановлен: ok=%v %+v", ok, recovered)
+	}
+	warnings := fake.find("sendMessage", func(b map[string]any) bool {
+		text, _ := b["text"].(string)
+		return chatIDOf(b) == testAdminID && strings.Contains(text, "Проверьте канал")
+	})
+	if len(warnings) != 1 {
+		t.Fatalf("ожидалось предупреждение администратору, получено %d", len(warnings))
+	}
+
+	// Планировщик не отправляет восстановленный черновик сам.
+	a.publishDue(ctx, time.Now().Add(time.Hour))
+	if published := fake.find("sendMessage", func(b map[string]any) bool { return chatIDOf(b) == testChannel }); len(published) != 0 {
+		t.Fatal("после перезапуска пост опубликован автоматически")
+	}
+
+	// Решение за администратором: явное нажатие «Опубликовать» отправляет пост.
+	admin := &telegram.User{ID: testAdminID, FirstName: "Admin"}
+	a.handleCallback(ctx, &telegram.CallbackQuery{
+		ID: "cb-retry", From: *admin,
+		Message: &telegram.Message{MessageID: recovered.MessageID, Chat: telegram.Chat{ID: testAdminID}},
+		Data:    actionPublish + ":" + id,
+	})
+	if published := fake.find("sendMessage", func(b map[string]any) bool { return chatIDOf(b) == testChannel }); len(published) != 1 {
+		t.Fatalf("после подтверждения опубликовано %d сообщений, ожидалось 1", len(published))
+	}
+}
+
+func TestStatusAndCancel(t *testing.T) {
+	fake := &fakeTelegram{}
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+
+	a := newTestAgent(t, srv, filepath.Join(t.TempDir(), "state.json"))
+	ctx := context.Background()
+	admin := &telegram.User{ID: testAdminID, FirstName: "Admin"}
+
+	send := func(text string) {
+		a.handleMessage(ctx, &telegram.Message{
+			From: admin, Chat: telegram.Chat{ID: testAdminID}, Date: time.Now().Unix(), Text: text,
+		})
+	}
+	hasReply := func(substr string) bool {
+		msgs := fake.find("sendMessage", func(b map[string]any) bool {
+			text, _ := b["text"].(string)
+			return chatIDOf(b) == testAdminID && strings.Contains(text, substr)
+		})
+		return len(msgs) > 0
+	}
+
+	send("/status")
+	if !hasReply("Активных черновиков нет") {
+		t.Fatal("пустой /status не сообщил об отсутствии черновиков")
+	}
+
+	send("/run")
+	d, _ := waitDraft(t, fake, a)
+
+	send("/status")
+	statusMsgs := fake.find("sendMessage", func(b map[string]any) bool {
+		text, _ := b["text"].(string)
+		return chatIDOf(b) == testAdminID && strings.Contains(text, "Активные черновики (1)")
+	})
+	if len(statusMsgs) != 1 {
+		t.Fatalf("ожидался один ответ /status, получено %d", len(statusMsgs))
+	}
+	status, _ := statusMsgs[0]["text"].(string)
+	for _, want := range []string{d.ID, "технологии", "без расписания"} {
+		if !strings.Contains(status, want) {
+			t.Errorf("в /status нет %q:\n%s", want, status)
+		}
+	}
+
+	// Откладываем и проверяем, что /status показывает время публикации.
+	a.handleCallback(ctx, &telegram.CallbackQuery{
+		ID: "cb-snooze", From: *admin,
+		Message: &telegram.Message{MessageID: d.MessageID, Chat: telegram.Chat{ID: testAdminID}},
+		Data:    fmt.Sprintf("%s:%s:%d", actionSnooze, d.ID, 180),
+	})
+	send("/status")
+	if !hasReply("публикация") {
+		t.Fatal("/status не показал отложенную публикацию")
+	}
+
+	// /cancel: подсказка, ненайденный id, затем отмена.
+	send("/cancel")
+	if !hasReply("Использование: /cancel") {
+		t.Error("нет подсказки по /cancel")
+	}
+	send("/cancel нет-такого")
+	if !hasReply("не найден") {
+		t.Error("нет сообщения о ненайденном черновике")
+	}
+	send("/cancel " + d.ID)
+	if !hasReply("отменён") {
+		t.Error("нет подтверждения отмены")
+	}
+	if _, ok := a.store.Draft(d.ID); ok {
+		t.Error("/cancel не удалил черновик")
+	}
+	edits := fake.find("editMessageText", func(b map[string]any) bool { return chatIDOf(b) == testAdminID })
+	if len(edits) == 0 {
+		t.Fatal("сообщение черновика не отредактировано")
+	}
+	if last, _ := edits[len(edits)-1]["text"].(string); !strings.Contains(last, "Отменено командой /cancel") {
+		t.Errorf("сообщение черновика не помечено отменённым: %q", last)
+	}
+}
+
+func TestFriendlyTelegramError(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{&telegram.APIError{Method: "sendMessage", Code: 403, Description: "Forbidden: bot was blocked by the user"}, "403"},
+		{&telegram.APIError{Method: "sendMessage", Code: 429, Description: "Too Many Requests"}, "429"},
+		{&telegram.APIError{Method: "sendMessage", Code: 400, Description: "Bad Request: message is too long"}, "4096"},
+		{errors.New("сеть недоступна"), "сеть недоступна"},
+	}
+	for _, tc := range cases {
+		if got := friendlyTelegramError(tc.err); !strings.Contains(got, tc.want) {
+			t.Errorf("friendlyTelegramError(%v) = %q, ожидалось вхождение %q", tc.err, got, tc.want)
+		}
+	}
 }
