@@ -122,11 +122,16 @@ func (s *Store) SetOffset(offset int64) error {
 	return s.saveLocked()
 }
 
-// IsSeen сообщает, попадала ли ссылка в предыдущие черновики.
+// IsSeen сообщает, попадала ли ссылка в предыдущие черновики. Проверяются
+// и канонический вид ссылки, и исходный — чтобы старые записи состояния,
+// сохранённые до очистки utm-меток, продолжали работать.
 func (s *Store) IsSeen(link string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.state.Seen[seenKey(link)]
+	if _, ok := s.state.Seen[seenKey(link)]; ok {
+		return true
+	}
+	_, ok := s.state.Seen[strings.ToLower(strings.TrimSpace(link))]
 	return ok
 }
 
@@ -434,7 +439,7 @@ func (s *Store) saveLocked() error {
 }
 
 func seenKey(link string) string {
-	return strings.ToLower(strings.TrimSpace(link))
+	return strings.ToLower(strings.TrimSpace(news.CanonicalLink(link)))
 }
 
 func cloneDraft(d Draft) Draft {

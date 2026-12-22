@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -12,22 +13,25 @@ import (
 
 // Config — настройки агента.
 type Config struct {
-	BotToken   string        // токен бота от @BotFather
-	AdminID    int64         // чат администратора, которому приходят черновики
-	ChannelID  int64         // канал для публикации; 0 — публиковать в чат администратора
-	Topic      string        // тема по умолчанию
-	Feeds      []string      // RSS/Atom-ленты
-	MaxNews    int           // сколько новостей брать в один пост
-	LLMBaseURL string        // база OpenAI-совместимого API
-	LLMAPIKey  string        // ключ LLM; пусто — генерация по шаблону
-	LLMModel   string        // модель
-	Interval   time.Duration // период автосбора; 0 — только вручную
-	StateFile  string        // путь к JSON-файлу состояния
+	BotToken      string             // токен бота от @BotFather
+	AdminID       int64              // чат администратора, которому приходят черновики
+	ChannelID     int64              // канал для публикации; 0 — публиковать в чат администратора
+	Topic         string             // тема по умолчанию
+	Feeds         []string           // RSS/Atom-ленты
+	MaxNews       int                // сколько новостей брать в один пост
+	MaxAge        time.Duration      // максимальный возраст новости; 0 — без ограничения
+	SourceWeights map[string]float64 // веса источников: домен или часть названия ленты
+	LLMBaseURL    string             // база OpenAI-совместимого API
+	LLMAPIKey     string             // ключ LLM; пусто — генерация по шаблону
+	LLMModel      string             // модель
+	Interval      time.Duration      // период автосбора; 0 — только вручную
+	StateFile     string             // путь к JSON-файлу состояния
 }
 
 const (
-	defaultFeeds = "https://habr.com/ru/rss/news/?fl=ru,https://3dnews.ru/news/rss/"
-	defaultState = "data/state.json"
+	defaultFeeds  = "https://habr.com/ru/rss/news/?fl=ru,https://3dnews.ru/news/rss/"
+	defaultState  = "data/state.json"
+	defaultMaxAge = 72 * time.Hour
 )
 
 // Load читает окружение и возвращает все ошибки валидации разом,
@@ -38,6 +42,7 @@ func Load() (Config, error) {
 		Topic:      envOr("TOPIC", "технологии"),
 		Feeds:      splitList(envOr("RSS_FEEDS", defaultFeeds)),
 		MaxNews:    5,
+		MaxAge:     defaultMaxAge,
 		LLMBaseURL: strings.TrimRight(envOr("LLM_BASE_URL", "https://api.openai.com/v1"), "/"),
 		LLMAPIKey:  strings.TrimSpace(os.Getenv("LLM_API_KEY")),
 		LLMModel:   envOr("LLM_MODEL", "gpt-4o-mini"),
@@ -81,6 +86,23 @@ func Load() (Config, error) {
 		}
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("MAX_AGE")); raw != "" {
+		if d, err := time.ParseDuration(raw); err != nil || d < 0 {
+			errs = append(errs, fmt.Errorf("MAX_AGE=%q: нужна длительность вида 72h или 30m (0 — без ограничения)", raw))
+		} else {
+			cfg.MaxAge = d
+		}
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("SOURCE_WEIGHTS")); raw != "" {
+		weights, err := parseWeights(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("SOURCE_WEIGHTS=%q: %w", raw, err))
+		} else {
+			cfg.SourceWeights = weights
+		}
+	}
+
 	if len(cfg.Feeds) == 0 {
 		errs = append(errs, errors.New("RSS_FEEDS пуст: укажите хотя бы одну ленту"))
 	}
@@ -96,6 +118,35 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// parseWeights разбирает список вида «habr.com=1.5, 3dnews.ru=1.2».
+// Ключи приводятся к нижнему регистру, веса должны быть положительными.
+func parseWeights(raw string) (map[string]float64, error) {
+	out := make(map[string]float64)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(part, "=")
+		if !ok {
+			return nil, errors.New("нужен формат источник=вес, например habr.com=1.5")
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			return nil, errors.New("пустое имя источника")
+		}
+		w, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+		if err != nil || math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 {
+			return nil, fmt.Errorf("вес источника %q должен быть положительным числом", key)
+		}
+		out[key] = w
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func splitList(raw string) []string {
