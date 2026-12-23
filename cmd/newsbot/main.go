@@ -32,8 +32,17 @@ func main() {
 	defer stop()
 
 	drafts, seen := store.Stats()
-	log.Printf("тема «%s», лент: %d, поисковых: %d, новостей в посте: до %d, генератор: %s",
-		cfg.Topic, len(cfg.Feeds), len(cfg.SearchFeeds), cfg.MaxNews, generatorName(cfg))
+	style := cfg.PromptStyle
+	if cfg.PromptFile != "" {
+		style += " (промпт из " + cfg.PromptFile + ")"
+	}
+	log.Printf("тема «%s», лент: %d, поисковых: %d, новостей в посте: до %d, генератор: %s, стиль: %s",
+		cfg.Topic, len(cfg.Feeds), len(cfg.SearchFeeds), cfg.MaxNews, generatorName(cfg), style)
+	if cfg.LLMAPIKey != "" {
+		log.Printf("LLM: модель=%s, «Переписать»=%s, температура=%.2f/%.2f, таймаут=%s, повторов=%d, цены за 1M токенов: вход $%.4f, выход $%.4f",
+			cfg.LLMModel, cfg.LLMRewriteModel, cfg.LLMTemperature, cfg.LLMRewriteTemperature,
+			cfg.LLMTimeout, cfg.LLMRetries, cfg.LLMPriceInput, cfg.LLMPriceOutput)
+	}
 	log.Printf("состояние: %s (черновиков: %d, ссылок: %d)", cfg.StateFile, drafts, seen)
 	if cfg.ChannelID != 0 {
 		log.Printf("публикация в канал %d", cfg.ChannelID)

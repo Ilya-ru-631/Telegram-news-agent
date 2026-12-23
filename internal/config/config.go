@@ -13,49 +13,76 @@ import (
 
 // Config — настройки агента.
 type Config struct {
-	BotToken      string             // токен бота от @BotFather
-	AdminID       int64              // чат администратора, которому приходят черновики
-	ChannelID     int64              // канал для публикации; 0 — публиковать в чат администратора
-	Topic         string             // тема по умолчанию
-	Feeds         []string           // RSS/Atom-ленты
-	SearchFeeds   []string           // шаблоны поисковых RSS с {query}
-	MaxNews       int                // сколько новостей брать в один пост
-	MaxAge        time.Duration      // максимальный возраст новости; 0 — без ограничения
-	SourceWeights map[string]float64 // веса источников: домен или часть названия ленты
-	FetchArticles bool               // извлекать полный текст статей по ссылкам
-	LLMBaseURL    string             // база OpenAI-совместимого API
-	LLMAPIKey     string             // ключ LLM; пусто — генерация по шаблону
-	LLMModel      string             // модель
-	Interval      time.Duration      // период автосбора; 0 — только вручную
-	StateFile     string             // путь к JSON-файлу состояния
+	BotToken              string             // токен бота от @BotFather
+	AdminID               int64              // чат администратора, которому приходят черновики
+	ChannelID             int64              // канал для публикации; 0 — публиковать в чат администратора
+	Topic                 string             // тема по умолчанию
+	Feeds                 []string           // RSS/Atom-ленты
+	SearchFeeds           []string           // шаблоны поисковых RSS с {query}
+	MaxNews               int                // сколько новостей брать в один пост
+	MaxAge                time.Duration      // максимальный возраст новости; 0 — без ограничения
+	SourceWeights         map[string]float64 // веса источников: домен или часть названия ленты
+	FetchArticles         bool               // извлекать полный текст статей по ссылкам
+	LLMBaseURL            string             // база OpenAI-совместимого API
+	LLMAPIKey             string             // ключ LLM; пусто — генерация по шаблону
+	LLMModel              string             // модель
+	LLMRewriteModel       string             // модель для «Переписать»; по умолчанию LLMModel
+	LLMTemperature        float64            // температура обычной генерации
+	LLMRewriteTemperature float64            // температура «Переписать»
+	LLMTimeout            time.Duration      // таймаут одной попытки запроса к LLM
+	LLMRetries            int                // повторов при временных ошибках LLM
+	LLMPriceInput         float64            // цена за 1M входных токенов, USD
+	LLMPriceOutput        float64            // цена за 1M выходных токенов, USD
+	PromptStyle           string             // встроенный стиль канала
+	PromptFile            string             // файл с системным промптом; пусто — промпт стиля
+	Prompt                string             // итоговый системный промпт для LLM
+	Interval              time.Duration      // период автосбора; 0 — только вручную
+	StateFile             string             // путь к JSON-файлу состояния
 }
 
 const (
-	defaultFeeds       = "https://habr.com/ru/rss/news/?fl=ru,https://3dnews.ru/news/rss/"
-	defaultSearchFeeds = "https://news.google.com/rss/search?q={query}&hl=ru&gl=RU&ceid=RU:ru"
-	defaultState       = "data/state.json"
-	defaultMaxAge      = 72 * time.Hour
+	defaultFeeds                 = "https://habr.com/ru/rss/news/?fl=ru,https://3dnews.ru/news/rss/"
+	defaultSearchFeeds           = "https://news.google.com/rss/search?q={query}&hl=ru&gl=RU&ceid=RU:ru"
+	defaultState                 = "data/state.json"
+	defaultMaxAge                = 72 * time.Hour
+	defaultLLMTemperature        = 0.4
+	defaultLLMRewriteTemperature = 0.8
+	defaultLLMTimeout            = 60 * time.Second
+	defaultLLMRetries            = 2
 )
 
 // Load читает окружение и возвращает все ошибки валидации разом,
 // чтобы не запускать бота с половиной настроек.
 func Load() (Config, error) {
 	cfg := Config{
-		BotToken:      strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
-		Topic:         envOr("TOPIC", "технологии"),
-		Feeds:         splitList(envOr("RSS_FEEDS", defaultFeeds)),
-		MaxNews:       5,
-		MaxAge:        defaultMaxAge,
-		FetchArticles: true,
-		LLMBaseURL:    strings.TrimRight(envOr("LLM_BASE_URL", "https://api.openai.com/v1"), "/"),
-		LLMAPIKey:     strings.TrimSpace(os.Getenv("LLM_API_KEY")),
-		LLMModel:      envOr("LLM_MODEL", "gpt-4o-mini"),
-		StateFile:     envOr("STATE_FILE", defaultState),
+		BotToken:              strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		Topic:                 envOr("TOPIC", "технологии"),
+		Feeds:                 splitList(envOr("RSS_FEEDS", defaultFeeds)),
+		MaxNews:               5,
+		MaxAge:                defaultMaxAge,
+		FetchArticles:         true,
+		LLMBaseURL:            strings.TrimRight(envOr("LLM_BASE_URL", "https://api.openai.com/v1"), "/"),
+		LLMAPIKey:             strings.TrimSpace(os.Getenv("LLM_API_KEY")),
+		LLMModel:              envOr("LLM_MODEL", "gpt-4o-mini"),
+		LLMTemperature:        defaultLLMTemperature,
+		LLMRewriteTemperature: defaultLLMRewriteTemperature,
+		LLMTimeout:            defaultLLMTimeout,
+		LLMRetries:            defaultLLMRetries,
+		StateFile:             envOr("STATE_FILE", defaultState),
 	}
 
 	var errs []error
 	if cfg.BotToken == "" {
 		errs = append(errs, errors.New("TELEGRAM_BOT_TOKEN не задан"))
+	}
+
+	promptFile := strings.TrimSpace(os.Getenv("PROMPT_FILE"))
+	if style, prompt, err := resolvePrompt(os.Getenv("PROMPT_STYLE"), promptFile); err != nil {
+		errs = append(errs, err)
+	} else {
+		cfg.PromptStyle = style
+		cfg.Prompt = prompt
+		cfg.PromptFile = promptFile
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("ADMIN_CHAT_ID")); raw == "" {
@@ -123,6 +150,53 @@ func Load() (Config, error) {
 		}
 	}
 
+	cfg.LLMRewriteModel = cfg.LLMModel
+	if raw := strings.TrimSpace(os.Getenv("LLM_REWRITE_MODEL")); raw != "" {
+		cfg.LLMRewriteModel = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("LLM_TEMPERATURE")); raw != "" {
+		if v, err := parseTemperature("LLM_TEMPERATURE", raw); err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.LLMTemperature = v
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LLM_REWRITE_TEMPERATURE")); raw != "" {
+		if v, err := parseTemperature("LLM_REWRITE_TEMPERATURE", raw); err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.LLMRewriteTemperature = v
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LLM_TIMEOUT")); raw != "" {
+		if d, err := time.ParseDuration(raw); err != nil || d <= 0 {
+			errs = append(errs, fmt.Errorf("LLM_TIMEOUT=%q: нужна положительная длительность вида 30s или 1m", raw))
+		} else {
+			cfg.LLMTimeout = d
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LLM_RETRIES")); raw != "" {
+		if n, err := strconv.Atoi(raw); err != nil || n < 0 || n > 5 {
+			errs = append(errs, fmt.Errorf("LLM_RETRIES=%q: нужно целое число от 0 до 5", raw))
+		} else {
+			cfg.LLMRetries = n
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LLM_PRICE_INPUT")); raw != "" {
+		if v, err := parsePrice("LLM_PRICE_INPUT", raw); err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.LLMPriceInput = v
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LLM_PRICE_OUTPUT")); raw != "" {
+		if v, err := parsePrice("LLM_PRICE_OUTPUT", raw); err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.LLMPriceOutput = v
+		}
+	}
+
 	if len(cfg.Feeds) == 0 {
 		errs = append(errs, errors.New("RSS_FEEDS пуст: укажите хотя бы одну ленту"))
 	}
@@ -183,6 +257,22 @@ func parseSearchFeeds(raw string) ([]string, error) {
 		}
 	}
 	return feeds, nil
+}
+
+func parseTemperature(name, raw string) (float64, error) {
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 2 {
+		return 0, fmt.Errorf("%s=%q: нужно число от 0 до 2", name, raw)
+	}
+	return v, nil
+}
+
+func parsePrice(name, raw string) (float64, error) {
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, fmt.Errorf("%s=%q: нужна неотрицательная цена за 1M токенов в USD", name, raw)
+	}
+	return v, nil
 }
 
 func splitList(raw string) []string {
