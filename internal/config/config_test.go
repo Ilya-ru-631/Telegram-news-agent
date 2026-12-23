@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +32,8 @@ func TestLoad(t *testing.T) {
 	t.Setenv("FETCH_ARTICLES", "false")
 	t.Setenv("STATE_FILE", "var/state.json")
 	t.Setenv("LLM_API_KEY", "   ")
+	t.Setenv("PROMPT_STYLE", "analytics")
+	t.Setenv("PROMPT_FILE", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -59,6 +63,12 @@ func TestLoad(t *testing.T) {
 	if cfg.LLMAPIKey != "" || cfg.LLMModel != "gpt-4o-mini" || cfg.LLMBaseURL != "https://api.openai.com/v1" {
 		t.Errorf("настройки LLM по умолчанию неверны: %+v", cfg)
 	}
+	if cfg.PromptStyle != "analytics" || !strings.Contains(cfg.Prompt, "аналитического") {
+		t.Errorf("стиль канала не применился: style=%q prompt=%q", cfg.PromptStyle, cfg.Prompt)
+	}
+	if cfg.PromptFile != "" {
+		t.Errorf("PromptFile = %q, ожидалось пусто", cfg.PromptFile)
+	}
 }
 
 func TestLoadDefaults(t *testing.T) {
@@ -68,6 +78,7 @@ func TestLoadDefaults(t *testing.T) {
 		"TELEGRAM_CHANNEL_ID", "TOPIC", "RSS_FEEDS", "SEARCH_FEEDS", "MAX_NEWS",
 		"RUN_INTERVAL", "MAX_AGE", "SOURCE_WEIGHTS", "FETCH_ARTICLES",
 		"STATE_FILE", "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL",
+		"PROMPT_STYLE", "PROMPT_FILE",
 	} {
 		t.Setenv(key, "")
 	}
@@ -90,6 +101,57 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if !cfg.FetchArticles {
 		t.Error("по умолчанию извлечение статей должно быть включено")
+	}
+	if cfg.PromptStyle != "digest" || !strings.Contains(cfg.Prompt, "редактор новостного Telegram-канала") {
+		t.Errorf("стиль по умолчанию неверен: style=%q prompt=%q", cfg.PromptStyle, cfg.Prompt)
+	}
+}
+
+func TestLoadPromptFileOverride(t *testing.T) {
+	t.Setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+	t.Setenv("ADMIN_CHAT_ID", "42")
+	t.Setenv("PROMPT_STYLE", "short")
+	promptPath := filepath.Join(t.TempDir(), "prompt.txt")
+	custom := "Ты редактор канала про космос. Пиши коротко и только по фактам."
+	if err := os.WriteFile(promptPath, []byte("  "+custom+"\n"), 0o600); err != nil {
+		t.Fatalf("запись промпта: %v", err)
+	}
+	t.Setenv("PROMPT_FILE", promptPath)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PromptStyle != "short" || cfg.Prompt != custom {
+		t.Errorf("PromptStyle=%q Prompt=%q, ожидался свой промпт для стиля short", cfg.PromptStyle, cfg.Prompt)
+	}
+	if cfg.PromptFile != promptPath {
+		t.Errorf("PromptFile = %q", cfg.PromptFile)
+	}
+}
+
+func TestLoadRejectsBadPromptSettings(t *testing.T) {
+	t.Setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+	t.Setenv("ADMIN_CHAT_ID", "42")
+
+	t.Setenv("PROMPT_STYLE", "unknown")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PROMPT_STYLE") {
+		t.Errorf("неизвестный стиль должен отклоняться: %v", err)
+	}
+
+	t.Setenv("PROMPT_STYLE", "digest")
+	t.Setenv("PROMPT_FILE", filepath.Join(t.TempDir(), "missing.txt"))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PROMPT_FILE") {
+		t.Errorf("отсутствующий файл промпта должен отклоняться: %v", err)
+	}
+
+	emptyPath := filepath.Join(t.TempDir(), "empty.txt")
+	if err := os.WriteFile(emptyPath, []byte(" \n"), 0o600); err != nil {
+		t.Fatalf("запись промпта: %v", err)
+	}
+	t.Setenv("PROMPT_FILE", emptyPath)
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "пуст") {
+		t.Errorf("пустой файл промпта должен отклоняться: %v", err)
 	}
 }
 

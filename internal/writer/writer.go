@@ -25,13 +25,14 @@ const (
 	maxSummaryForLLM = 400
 )
 
-const systemPrompt = `Ты редактор новостного Telegram-канала. По присланным материалам напиши готовый пост на русском языке.
+const defaultSystemPrompt = `Ты редактор новостного Telegram-канала. По присланным материалам напиши готовый пост на русском языке.
 
 Требования:
 - Опирайся только на факты из материалов, ничего не выдумывай и не додумывай.
 - Начни с цепляющего заголовка без слов «Заголовок:» и без Markdown-разметки.
 - Дальше — 2–4 коротких абзаца или список; объём поста 600–1000 знаков.
 - В конце добавь блок «Источники:» со ссылками из материалов.
+- Указывай только те ссылки, которые есть в поле «Ссылка» материалов.
 - Только обычный текст: без Markdown, HTML, хештегов и нумерации в начале.
 - Уместно 1–3 эмодзи, не больше.
 - Не упоминай, что материалы тебе прислали, и не пиши пояснений к заданию.`
@@ -39,17 +40,19 @@ const systemPrompt = `Ты редактор новостного Telegram-кан
 // Options — параметры LLM. APIKey может быть пустым: тогда Writer всегда
 // отвечает шаблонным дайджестом.
 type Options struct {
-	BaseURL string
-	APIKey  string
-	Model   string
+	BaseURL      string
+	APIKey       string
+	Model        string
+	SystemPrompt string // системный промпт стиля; пусто — встроенный
 }
 
 // Writer превращает набор новостей в текст поста.
 type Writer struct {
-	baseURL string
-	apiKey  string
-	model   string
-	client  *http.Client
+	baseURL      string
+	apiKey       string
+	model        string
+	systemPrompt string
+	client       *http.Client
 }
 
 func New(opts Options) *Writer {
@@ -61,11 +64,16 @@ func New(opts Options) *Writer {
 	if model == "" {
 		model = "gpt-4o-mini"
 	}
+	systemPrompt := strings.TrimSpace(opts.SystemPrompt)
+	if systemPrompt == "" {
+		systemPrompt = defaultSystemPrompt
+	}
 	return &Writer{
-		baseURL: base,
-		apiKey:  opts.APIKey,
-		model:   model,
-		client:  &http.Client{Timeout: 90 * time.Second},
+		baseURL:      base,
+		apiKey:       opts.APIKey,
+		model:        model,
+		systemPrompt: systemPrompt,
+		client:       &http.Client{Timeout: 90 * time.Second},
 	}
 }
 
@@ -100,7 +108,11 @@ type chatResponse struct {
 }
 
 func (w *Writer) writeWithLLM(ctx context.Context, topic string, items []news.Item) (string, error) {
-	system, user := buildPrompt(topic, items)
+	_, user := buildPrompt(topic, items)
+	system := strings.TrimSpace(w.systemPrompt)
+	if system == "" {
+		system = defaultSystemPrompt
+	}
 	body, err := json.Marshal(chatRequest{
 		Model: w.model,
 		Messages: []chatMessage{
@@ -164,7 +176,7 @@ func buildPrompt(topic string, items []news.Item) (system, user string) {
 		}
 		fmt.Fprintf(&b, "Ссылка: %s\n", it.Link)
 	}
-	return systemPrompt, b.String()
+	return defaultSystemPrompt, b.String()
 }
 
 // itemBody выбирает, что показать LLM: полный текст статьи, если он есть,

@@ -26,6 +26,9 @@ type Config struct {
 	LLMBaseURL    string             // база OpenAI-совместимого API
 	LLMAPIKey     string             // ключ LLM; пусто — генерация по шаблону
 	LLMModel      string             // модель
+	PromptStyle   string             // встроенный стиль канала
+	PromptFile    string             // файл с системным промптом; пусто — промпт стиля
+	Prompt        string             // итоговый системный промпт для LLM
 	Interval      time.Duration      // период автосбора; 0 — только вручную
 	StateFile     string             // путь к JSON-файлу состояния
 }
@@ -56,6 +59,15 @@ func Load() (Config, error) {
 	var errs []error
 	if cfg.BotToken == "" {
 		errs = append(errs, errors.New("TELEGRAM_BOT_TOKEN не задан"))
+	}
+
+	promptFile := strings.TrimSpace(os.Getenv("PROMPT_FILE"))
+	if style, prompt, err := resolvePrompt(os.Getenv("PROMPT_STYLE"), promptFile); err != nil {
+		errs = append(errs, err)
+	} else {
+		cfg.PromptStyle = style
+		cfg.Prompt = prompt
+		cfg.PromptFile = promptFile
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("ADMIN_CHAT_ID")); raw == "" {
