@@ -82,14 +82,24 @@ type Agent struct {
 }
 
 func New(cfg config.Config, store *storage.Store) *Agent {
+	temperature := cfg.LLMTemperature
+	rewriteTemperature := cfg.LLMRewriteTemperature
 	return &Agent{
 		cfg:   cfg,
 		tg:    telegram.New(cfg.BotToken),
 		feeds: &http.Client{Timeout: 20 * time.Second},
 		writer: writer.New(writer.Options{
-			BaseURL: cfg.LLMBaseURL,
-			APIKey:  cfg.LLMAPIKey,
-			Model:   cfg.LLMModel,
+			BaseURL:            cfg.LLMBaseURL,
+			APIKey:             cfg.LLMAPIKey,
+			Model:              cfg.LLMModel,
+			RewriteModel:       cfg.LLMRewriteModel,
+			Temperature:        &temperature,
+			RewriteTemperature: &rewriteTemperature,
+			SystemPrompt:       cfg.Prompt,
+			Timeout:            cfg.LLMTimeout,
+			MaxAttempts:        cfg.LLMRetries + 1,
+			PriceInput:         cfg.LLMPriceInput,
+			PriceOutput:        cfg.LLMPriceOutput,
 		}),
 		store:  store,
 		offset: store.Offset(),
@@ -550,7 +560,7 @@ func (a *Agent) regenerate(ctx context.Context, cq *telegram.CallbackQuery, d st
 	// Сначала отвечаем на нажатие, иначе Telegram покажет «часики» ожидания.
 	a.answer(ctx, cq.ID, "🔄 Пишу новый вариант…", false)
 
-	post := a.writer.Write(ctx, d.Topic, d.Items)
+	post := a.writer.Rewrite(ctx, d.Topic, d.Items, d.Post)
 	updated, err := a.store.SetDraftPost(d.ID, post)
 	switch {
 	case errors.Is(err, storage.ErrBusy), errors.Is(err, storage.ErrNotFound):

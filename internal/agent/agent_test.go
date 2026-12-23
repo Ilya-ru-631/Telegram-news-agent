@@ -800,6 +800,118 @@ func TestProposeUsesSearchFeedAndFullArticle(t *testing.T) {
 	}
 }
 
+func TestRegenerateUsesRewriteModelAndPrompt(t *testing.T) {
+	fake := &fakeTelegram{}
+	tgHandler := fake.handler(t)
+
+	type llmMessage struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	type llmRequest struct {
+		Model       string       `json:"model"`
+		Temperature float64      `json:"temperature"`
+		Messages    []llmMessage `json:"messages"`
+	}
+	var mu sync.Mutex
+	var reqs []llmRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rss":
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Тестовая лента</title>
+<item>
+  <title>Новость дня</title>
+  <link>https://example.com/news</link>
+  <description>Подробности.</description>
+</item>
+</channel></rss>`))
+		case "/v1/chat/completions":
+			var req llmRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("декодирование запроса LLM: %v", err)
+			}
+			mu.Lock()
+			reqs = append(reqs, req)
+			n := len(reqs)
+			mu.Unlock()
+			content := "Первый вариант https://example.com/news"
+			if n > 1 {
+				content = "Второй вариант https://example.com/news"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+				"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+			})
+		default:
+			tgHandler.ServeHTTP(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	store, err := storage.Open(statePath)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	cfg := config.Config{
+		BotToken:              testToken,
+		AdminID:               testAdminID,
+		ChannelID:             testChannel,
+		Topic:                 "технологии",
+		Feeds:                 []string{srv.URL + "/rss"},
+		MaxNews:               1,
+		LLMBaseURL:            srv.URL + "/v1",
+		LLMAPIKey:             "key",
+		LLMModel:              "main-model",
+		LLMRewriteModel:       "rewrite-model",
+		LLMTemperature:        0.35,
+		LLMRewriteTemperature: 0.85,
+		Prompt:                "Ты тестовый редактор.",
+		LLMTimeout:            5 * time.Second,
+		StateFile:             statePath,
+	}
+	a := New(cfg, store)
+	a.tg = telegram.New(testToken, telegram.WithBaseURL(srv.URL))
+	a.feeds = srv.Client()
+
+	ctx := context.Background()
+	admin := &telegram.User{ID: testAdminID, FirstName: "Admin"}
+	a.handleMessage(ctx, runCmd(admin))
+	d, _ := waitDraft(t, fake, a)
+	if d.Post != "Первый вариант https://example.com/news" {
+		t.Fatalf("первый пост = %q", d.Post)
+	}
+
+	a.handleCallback(ctx, &telegram.CallbackQuery{
+		ID:      "cb-regen",
+		From:    *admin,
+		Message: &telegram.Message{MessageID: d.MessageID, Chat: telegram.Chat{ID: testAdminID}},
+		Data:    actionRegenerate + ":" + d.ID,
+	})
+	updated, ok := a.store.Draft(d.ID)
+	if !ok || updated.Post != "Второй вариант https://example.com/news" {
+		t.Fatalf("после «Переписать» пост = %q (ok=%v)", updated.Post, ok)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("запросов к LLM: %d, ожидалось 2", len(reqs))
+	}
+	if reqs[0].Model != "main-model" || reqs[0].Temperature != 0.35 {
+		t.Errorf("неожиданные параметры первой генерации: %+v", reqs[0])
+	}
+	if reqs[1].Model != "rewrite-model" || reqs[1].Temperature != 0.85 {
+		t.Errorf("неожиданные параметры «Переписать»: %+v", reqs[1])
+	}
+	if len(reqs[1].Messages) != 2 || !strings.Contains(reqs[1].Messages[0].Content, "повторная генерация") {
+		t.Errorf("в запросе «Переписать» нет указания на новый вариант: %+v", reqs[1].Messages)
+	}
+	if !strings.Contains(reqs[1].Messages[1].Content, "Первый вариант https://example.com/news") {
+		t.Errorf("в запросе «Переписать» нет прошлого варианта: %q", reqs[1].Messages[1].Content)
+	}
+}
+
 func TestFriendlyTelegramError(t *testing.T) {
 	cases := []struct {
 		err  error

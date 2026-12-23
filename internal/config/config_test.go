@@ -34,6 +34,13 @@ func TestLoad(t *testing.T) {
 	t.Setenv("LLM_API_KEY", "   ")
 	t.Setenv("PROMPT_STYLE", "analytics")
 	t.Setenv("PROMPT_FILE", "")
+	t.Setenv("LLM_TEMPERATURE", "0.7")
+	t.Setenv("LLM_REWRITE_MODEL", "rewrite-mini")
+	t.Setenv("LLM_REWRITE_TEMPERATURE", "0.95")
+	t.Setenv("LLM_TIMEOUT", "20s")
+	t.Setenv("LLM_RETRIES", "4")
+	t.Setenv("LLM_PRICE_INPUT", "1.25")
+	t.Setenv("LLM_PRICE_OUTPUT", "5")
 
 	cfg, err := Load()
 	if err != nil {
@@ -69,6 +76,15 @@ func TestLoad(t *testing.T) {
 	if cfg.PromptFile != "" {
 		t.Errorf("PromptFile = %q, ожидалось пусто", cfg.PromptFile)
 	}
+	if cfg.LLMTemperature != 0.7 || cfg.LLMRewriteTemperature != 0.95 || cfg.LLMRewriteModel != "rewrite-mini" {
+		t.Errorf("настройки LLM не применились: %+v", cfg)
+	}
+	if cfg.LLMTimeout != 20*time.Second || cfg.LLMRetries != 4 {
+		t.Errorf("таймаут/повторы LLM = %s/%d", cfg.LLMTimeout, cfg.LLMRetries)
+	}
+	if cfg.LLMPriceInput != 1.25 || cfg.LLMPriceOutput != 5 {
+		t.Errorf("цены LLM = %v/%v", cfg.LLMPriceInput, cfg.LLMPriceOutput)
+	}
 }
 
 func TestLoadDefaults(t *testing.T) {
@@ -78,7 +94,9 @@ func TestLoadDefaults(t *testing.T) {
 		"TELEGRAM_CHANNEL_ID", "TOPIC", "RSS_FEEDS", "SEARCH_FEEDS", "MAX_NEWS",
 		"RUN_INTERVAL", "MAX_AGE", "SOURCE_WEIGHTS", "FETCH_ARTICLES",
 		"STATE_FILE", "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL",
-		"PROMPT_STYLE", "PROMPT_FILE",
+		"PROMPT_STYLE", "PROMPT_FILE", "LLM_TEMPERATURE", "LLM_REWRITE_MODEL",
+		"LLM_REWRITE_TEMPERATURE", "LLM_TIMEOUT", "LLM_RETRIES",
+		"LLM_PRICE_INPUT", "LLM_PRICE_OUTPUT",
 	} {
 		t.Setenv(key, "")
 	}
@@ -104,6 +122,15 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.PromptStyle != "digest" || !strings.Contains(cfg.Prompt, "редактор новостного Telegram-канала") {
 		t.Errorf("стиль по умолчанию неверен: style=%q prompt=%q", cfg.PromptStyle, cfg.Prompt)
+	}
+	if cfg.LLMTemperature != 0.4 || cfg.LLMRewriteTemperature != 0.8 {
+		t.Errorf("температуры по умолчанию = %v/%v", cfg.LLMTemperature, cfg.LLMRewriteTemperature)
+	}
+	if cfg.LLMRewriteModel != "gpt-4o-mini" || cfg.LLMTimeout != 60*time.Second || cfg.LLMRetries != 2 {
+		t.Errorf("настройки LLM по умолчанию = %+v", cfg)
+	}
+	if cfg.LLMPriceInput != 0 || cfg.LLMPriceOutput != 0 {
+		t.Errorf("цены LLM по умолчанию = %v/%v", cfg.LLMPriceInput, cfg.LLMPriceOutput)
 	}
 }
 
@@ -178,12 +205,22 @@ func TestLoadRejectsBadValues(t *testing.T) {
 	t.Setenv("SOURCE_WEIGHTS", "habr.com=abc")
 	t.Setenv("SEARCH_FEEDS", "https://example.com/rss")
 	t.Setenv("FETCH_ARTICLES", "может")
+	t.Setenv("LLM_TEMPERATURE", "3")
+	t.Setenv("LLM_REWRITE_TEMPERATURE", "-1")
+	t.Setenv("LLM_TIMEOUT", "0s")
+	t.Setenv("LLM_RETRIES", "99")
+	t.Setenv("LLM_PRICE_INPUT", "-0.5")
+	t.Setenv("LLM_PRICE_OUTPUT", "дорого")
 
 	_, err := Load()
 	if err == nil {
 		t.Fatal("ожидалась ошибка валидации")
 	}
-	for _, want := range []string{"TELEGRAM_CHANNEL_ID", "MAX_NEWS", "RUN_INTERVAL", "MAX_AGE", "SOURCE_WEIGHTS", "SEARCH_FEEDS", "FETCH_ARTICLES"} {
+	for _, want := range []string{
+		"TELEGRAM_CHANNEL_ID", "MAX_NEWS", "RUN_INTERVAL", "MAX_AGE", "SOURCE_WEIGHTS",
+		"SEARCH_FEEDS", "FETCH_ARTICLES", "LLM_TEMPERATURE", "LLM_REWRITE_TEMPERATURE",
+		"LLM_TIMEOUT", "LLM_RETRIES", "LLM_PRICE_INPUT", "LLM_PRICE_OUTPUT",
+	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("в ошибке нет %s: %v", want, err)
 		}
